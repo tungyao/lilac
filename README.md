@@ -96,7 +96,7 @@ dev/                          本地 sshd 联调脚本
 ## 已验证
 
 - 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 40（含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22、`lilac` 应用模型与同步记录 9，共 **166 项通过**。
-- 构建产物：Windows `dist/lilac.exe` 30,635,520 字节（29.2 MiB，便携 zip 12.9 MB）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 构建产物：Windows `dist/lilac.exe` 31,245,312 字节（29.8 MiB，便携 zip 12.5 MB）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
