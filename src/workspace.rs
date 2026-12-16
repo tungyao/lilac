@@ -209,6 +209,46 @@ impl LilacApp {
                     }),
             );
 
+        let sync_count = self.sync_record_count;
+        let sync_fg = if sync_count > 0 {
+            theme.accent_foreground
+        } else {
+            theme.muted_foreground
+        };
+        let sync_chip = div()
+            .id("titlebar-sync-records")
+            .h_flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(9.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(if sync_count > 0 {
+                theme.accent
+            } else {
+                theme.muted.opacity(0.6)
+            })
+            .hover(move |s| s.opacity(0.88))
+            .child(icon(IconName::DatabaseBackup, 15., sync_fg))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(sync_fg)
+                    .child("同步记录"),
+            )
+            .when(sync_count > 0, |s| {
+                s.child(pill(
+                    format!("{sync_count}"),
+                    theme.primary,
+                    theme.primary_foreground,
+                ))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_sync_records_window(window, cx);
+            }));
+
         div()
             .h_flex()
             .items_center()
@@ -247,6 +287,7 @@ impl LilacApp {
                 s.child(pill("演示模式", theme.accent, theme.accent_foreground))
             })
             .child(div().flex_1())
+            .when(!locked, |s| s.child(sync_chip))
             .child(vault_chip)
             .child(
                 icon_button(

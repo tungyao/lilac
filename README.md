@@ -8,6 +8,8 @@
 |---|---|
 | ![welcome](docs/screenshots/welcome.png) | ![terminal](docs/screenshots/terminal.png) |
 
+![同步记录 · 传输备份](docs/screenshots/sync-records.png)
+
 ## 功能
 
 **主机与凭据**
@@ -25,6 +27,10 @@
 
 **SFTP（`russh-sftp 4.0.0`）**
 - WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。
+- **多选 / 全选**：单击单选、Ctrl/Cmd+单击切换、Shift+单击连选；面板顶部「全选」按钮与 `Ctrl+A`，底部显示已选数量与文件总大小；上传 / 下载 / 批量删除均对所选全部项目生效。
+- **同步浏览**：顶部开关；在任一侧进入子目录、返回上级、点击面包屑或输入路径时，另一侧自动跟随相同的相对路径（本地不存在的目标会保持原地）。
+- **传输备份**：顶部开关（默认开启）；上传 / 下载前自动把**将被覆盖的目标端文件**备份到本地 `<data_dir>/sync-records/records/<id>/`（上传备份远端旧文件、下载备份本地旧文件），并写入同步记录索引；开启备份时覆盖写入，关闭时保持“目标存在则跳过”策略。
+- **同步记录窗口**：标题栏「同步记录」图标（带记录数角标）打开独立窗口，查看每次传输的主机/方向/目录/文件清单/备份大小，可单文件或整条记录「恢复」（本地备份直接写回；远端备份通过当前已连接的同主机 SFTP 会话写回原始路径），也可删除记录及备份。
 - 传输引擎：32 KiB 分块 × 16 个在途请求流水线、默认 3 文件并行（1–10 可调）、超 100 KiB 文件走 `<name>.filepart` + fsync journal 断点续传、原子改名（`posix-rename`）、失败退避重试、冲突策略（Ask/Overwrite/Skip/Rename/Resume）、进度/速度/ETA 广播。
 - 底部传输队列：逐文件进度条、速度/ETA、取消、清除已完成；每次打开 SFTP 标签使用独立 SSH 连接（不依赖终端）。
 
@@ -36,6 +42,7 @@
 **界面**
 - GPUI + `gpui-kit 1.0.0`（GPUI 0.3.0 + gpui-component 1.0）：默认 **Lavender Light** 白紫主题（`#FAF8FF` 底 / `#6D4AFF` 主色 / `#EDE7FF` 强调），另有 Lavender Dark 与跟随系统；Lucide 图标按需内嵌（控制体积）。
 - 界面文案：简体中文（集中在 `src/strings.rs`，预留 i18n）。
+- 独立多窗口：同步记录使用 GPUI 原生第二窗口（`open_window`），与主窗口共享主题并实时刷新。
 
 ## 快速开始
 
@@ -74,7 +81,7 @@ cargo run            # 或 scripts/build-linux.sh
 ## 工作区结构
 
 ```
-src/                          GPUI 应用（主题、界面、对话框、SSH/SFTP 适配、终端标签）
+src/                          GPUI 应用（主题、界面、对话框、SSH/SFTP 适配、终端标签、同步记录窗口）
 crates/lilac-ssh/             SSH 核心：路线/代理/跳板、认证、known_hosts、PTY/exec/SFTP 通道（46 测试）
 crates/lilac-sftp/            SFTP 引擎：分块流水线、并行、续传 journal、队列（40 测试）
 crates/lilac-vault/           加密保险库：SQLite + Argon2id/XChaCha20-Poly1305 + 钥匙串（14 测试）
@@ -88,18 +95,20 @@ dev/                          本地 sshd 联调脚本
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 40（含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22、`lilac` 应用模型 7，共 **164 项通过**。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 40（含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22、`lilac` 应用模型与同步记录 9，共 **166 项通过**。
 - 构建产物：Windows `dist/lilac.exe` 30,635,520 字节（29.2 MiB，便携 zip 12.9 MB）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
+- SFTP 新功能实测（真实 OpenSSH + Xvfb）：全选 / Ctrl 多选并批量上传；开启同步浏览后本地进入 `testdir` 远端自动跟随 `/home/lilac/testdir`；上传覆盖前备份远端旧内容、下载覆盖前备份本地旧内容（备份文件内容与索引核对一致）；点击标题栏「同步记录」打开独立窗口，恢复本地旧文件与远端旧文件均成功写回，记录状态变为「已恢复」。
 
 ## 已知限制 / 后续路线
 
 - **端口转发**：规则可增删改并存入保险库，但 `-L/-R/-D` 实际转发引擎尚未实现（界面已提示）。
-- **SFTP 冲突交互**：引擎支持 Ask/Overwrite/Skip/Rename/Resume，界面暂用默认策略（目标存在则跳过），尚无冲突选择弹窗；暂无系统级拖放。
+- **SFTP 冲突交互**：引擎支持 Ask/Overwrite/Skip/Rename/Resume；界面暂未提供逐文件冲突选择弹窗——开启「传输备份」时先备份再覆盖（Overwrite），关闭时目标已存在则跳过（Skip）；暂无系统级拖放。
+- **远端恢复会话**：上传方向（远端旧文件）的备份恢复需要主窗口仍有已连接同一主机的 SFTP 标签页；若已关闭该标签，请重新打开该主机的 SFTP 后再在同步记录窗口中点击恢复（本地下载备份的恢复不受限制）。
 - **状态栏延迟**：尚未测 RTT，显示“延迟 —”。
-- 暂未包含：本地终端、Telnet/串口、ZMODEM、内置文本编辑器/同步浏览、FIDO2 `sk-*` 安全密钥、Agent 转发开关、自动更新与代码签名。
+- 暂未包含：本地终端、Telnet/串口、ZMODEM、内置文本编辑器、FIDO2 `sk-*` 安全密钥、Agent 转发开关、自动更新与代码签名。
 - **Windows 真机运行**尚未由本机验证（本机为无显示 Linux，仅完成交叉构建与 Linux/Xvfb 实测）；首次在 Windows 上运行时若遇 GPUI 平台问题请优先按 `docs/build-windows.md` 排障。
 - macOS 未构建/验证。
 

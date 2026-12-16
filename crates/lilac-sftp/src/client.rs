@@ -6,7 +6,7 @@
 //! bound chunk sizes / in-flight requests, and pipeline offset-based reads and
 //! writes explicitly with `SftpHandle` byte handles.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
@@ -16,8 +16,11 @@ use russh_sftp::client::rawsession::Limits as RawLimits;
 use russh_sftp::client::{Config as ClientConfig, RawSftpSession};
 use russh_sftp::extensions::{FSYNC, LIMITS, POSIX_RENAME};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::SftpError;
+use crate::pipeline::{PumpError, pump_download, pump_upload};
 
 /// Configuration for [`SftpClient`] and [`crate::TransferManager`].
 #[derive(Debug, Clone)]
@@ -694,6 +697,177 @@ impl SftpClient {
             let _ = self.set_permissions(path, m).await;
         }
         result
+    }
+
+    /// Stream a remote regular file to `local_path` using the negotiated
+    /// pipelined chunk size (no resume journal, always starts from offset 0).
+    /// Missing local parent directories are created. Returns the byte count.
+    pub async fn download_file_to(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> Result<u64, SftpError> {
+        let meta = self.metadata(remote_path).await?;
+        if meta.kind != EntryKind::File {
+            return Err(SftpError::Transfer(format!(
+                "{remote_path}: not a regular file"
+            )));
+        }
+        let size = meta.size;
+        let local_display = local_path.to_string_lossy().into_owned();
+        if let Some(parent) = local_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| SftpError::from_io(Some(&local_display), e))?;
+        }
+        let handle = self
+            .session
+            .open(
+                remote_path.to_string(),
+                OpenFlags::READ,
+                FileAttributes::empty(),
+            )
+            .await
+            .map_err(|e| SftpError::from_sftp(e, Some(remote_path)))?
+            .handle;
+        let mut file = match tokio::fs::File::create(local_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.session.close(handle).await;
+                return Err(SftpError::from_io(Some(&local_display), e));
+            }
+        };
+        let cancel = CancellationToken::new();
+        let pump_result = pump_download(
+            &self.session,
+            handle.clone(),
+            &mut file,
+            &local_display,
+            remote_path,
+            size,
+            0,
+            self.effective_download_chunk,
+            self.effective_max_in_flight,
+            &cancel,
+            None,
+            |_| {},
+        )
+        .await;
+        let flush_result = match &pump_result {
+            Ok(()) => file
+                .flush()
+                .await
+                .map_err(|e| SftpError::from_io(Some(&local_display), e)),
+            Err(_) => Ok(()),
+        };
+        drop(file);
+        let close_res = self
+            .session
+            .close(handle)
+            .await
+            .map(|_| ())
+            .map_err(|e| SftpError::from_sftp(e, Some(remote_path)));
+        match pump_result {
+            Ok(()) => {
+                flush_result?;
+                close_res?;
+                Ok(size)
+            }
+            Err(e) => {
+                let _ = close_res;
+                let _ = tokio::fs::remove_file(local_path).await;
+                Err(match e {
+                    PumpError::Cancelled => SftpError::Cancelled,
+                    PumpError::SourceChanged(msg) => SftpError::Transfer(msg),
+                    PumpError::Sftp(err) => err,
+                })
+            }
+        }
+    }
+
+    /// Stream a local file to `remote_path` with the negotiated pipelined chunk
+    /// size, creating missing remote parent directories. Returns the byte count.
+    pub async fn upload_file_from(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        mode: Option<u32>,
+    ) -> Result<u64, SftpError> {
+        let local_display = local_path.to_string_lossy().into_owned();
+        let meta = tokio::fs::metadata(local_path)
+            .await
+            .map_err(|e| SftpError::from_io(Some(&local_display), e))?;
+        if !meta.is_file() {
+            return Err(SftpError::Transfer(format!(
+                "{local_display}: not a regular file"
+            )));
+        }
+        let size = meta.len();
+        if let Some(idx) = remote_path.rfind('/') {
+            let parent = if idx == 0 { "/" } else { &remote_path[..idx] };
+            self.mkdir_all(parent).await?;
+        }
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = mode.map(|m| m & 0o7777);
+        let handle = self
+            .session
+            .open(
+                remote_path.to_string(),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                attrs,
+            )
+            .await
+            .map_err(|e| SftpError::from_sftp(e, Some(remote_path)))?
+            .handle;
+        let cancel = CancellationToken::new();
+        let pump_result = pump_upload(
+            &self.session,
+            handle.clone(),
+            local_path,
+            remote_path,
+            size,
+            0,
+            self.effective_upload_chunk,
+            self.effective_max_in_flight,
+            &cancel,
+            None,
+            |_| {},
+        )
+        .await;
+        let fsync_result = match &pump_result {
+            Ok(()) if self.capabilities.fsync => self
+                .session
+                .fsync(handle.clone())
+                .await
+                .map(|_| ())
+                .map_err(|e| SftpError::from_sftp(e, Some(remote_path))),
+            _ => Ok(()),
+        };
+        let close_res = self
+            .session
+            .close(handle)
+            .await
+            .map(|_| ())
+            .map_err(|e| SftpError::from_sftp(e, Some(remote_path)));
+        let result = match pump_result {
+            Ok(()) => fsync_result.and(close_res),
+            Err(e) => {
+                let _ = close_res;
+                Err(match e {
+                    PumpError::Cancelled => SftpError::Cancelled,
+                    PumpError::SourceChanged(msg) => SftpError::Transfer(msg),
+                    PumpError::Sftp(err) => err,
+                })
+            }
+        };
+        if result.is_ok()
+            && let Some(m) = mode
+        {
+            let _ = self.set_permissions(remote_path, m).await;
+        }
+        result.map(|_| size)
     }
 }
 

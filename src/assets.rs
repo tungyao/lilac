@@ -8,9 +8,12 @@ use std::borrow::Cow;
 /// 额外内嵌的 Lucide 图标：`(资源路径, SVG 字节)`。
 const EXTRA_ICONS: &[(&str, &[u8])] = &[
     icons::Activity,
+    icons::ArchiveRestore,
     icons::ArrowDownUp,
     icons::Clock,
     icons::Database,
+    icons::DatabaseBackup,
+    icons::FileClock,
     icons::Eraser,
     icons::FileArchive,
     icons::FileCode,
@@ -24,6 +27,8 @@ const EXTRA_ICONS: &[(&str, &[u8])] = &[
     icons::KeyRound,
     icons::Languages,
     icons::Link,
+    icons::Link2,
+    icons::ListChecks,
     icons::Lock,
     icons::LockKeyhole,
     icons::LockOpen,

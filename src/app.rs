@@ -11,6 +11,8 @@ use crate::models::*;
 use crate::sftp_view::{SftpSessionInfo, SftpView, SftpViewEvent};
 use crate::ssh_backend::{self, PrepError, UiEvent};
 use crate::strings::{sidebar, toasts, unlock as unlock_strings, welcome};
+use crate::sync_records::{self, SyncDirection, SyncRecord, SyncSessionMeta};
+use crate::sync_records_view::{SyncRecordsView, SyncRecordsViewEvent};
 use crate::terminal_pane::{SessionCommand, TerminalStatus, TerminalTab};
 use crate::theme::{self, ThemeKind};
 use crate::toast::{Toast, ToastKind};
@@ -18,7 +20,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -115,6 +117,11 @@ pub struct LilacApp {
     pub settings_proxy_port: Entity<InputState>,
     pub settings_proxy_username: Entity<InputState>,
     pub settings_proxy_password: Entity<InputState>,
+
+    // 同步记录（传输备份）独立窗口
+    pub sync_records_view: Option<Entity<SyncRecordsView>>,
+    sync_records_window: Option<AnyWindowHandle>,
+    pub sync_record_count: usize,
 
     // 浮层
     pub dialog: Option<DialogState>,
@@ -231,6 +238,7 @@ impl LilacApp {
         let settings_proxy_password = new_masked_input_app(window, cx, "密码（可选）", "");
 
         let focus_handle = cx.focus_handle();
+        let sync_record_count = sync_records::load_index(&data_dir).records.len();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
         let mut app = Self {
             store,
@@ -263,6 +271,9 @@ impl LilacApp {
             settings_proxy_port,
             settings_proxy_username,
             settings_proxy_password,
+            sync_records_view: None,
+            sync_records_window: None,
+            sync_record_count,
             dialog: None,
             context_menu: None,
             tab_menu_open: false,
@@ -345,6 +356,7 @@ impl LilacApp {
 
     pub fn reload_data(&mut self, cx: &mut Context<Self>) {
         self.vault_info = self.store.info();
+        self.sync_record_count = sync_records::load_index(&self.data_dir).records.len();
         if self.store.is_locked() {
             self.hosts.clear();
             self.credentials.clear();
@@ -386,6 +398,9 @@ impl LilacApp {
         for view in views {
             let options = options.clone();
             view.update(cx, |view, cx| view.set_options(options, cx));
+        }
+        if let Some(view) = &self.sync_records_view {
+            view.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -644,7 +659,9 @@ impl LilacApp {
             self.add_toast(ToastKind::Error, "锁定失败", err, cx);
             return;
         }
-        // 关闭所有会话与标签，清除内存中的秘密副本。
+        // 关闭同步记录窗口与所有会话/标签，清除内存中的秘密副本。
+        self.close_sync_records_window(cx);
+        self.sync_records_view = None;
         self.terminals.clear();
         self.tabs.clear();
         let welcome_id = self.alloc_tab_id();
@@ -1889,15 +1906,22 @@ impl LilacApp {
     ) {
         let view = match prepared {
             Some(prepared) => {
-                let journal_dir = self.data_dir.join("sftp-journal");
                 let parallel_files = self.settings.sftp_parallel.clamp(1, 10) as usize;
                 let app_event_tx = self.event_tx.clone();
+                let sync_meta = SyncSessionMeta {
+                    data_dir: self.data_dir.clone(),
+                    host_id: info.host_id.clone(),
+                    host_label: info.title.clone(),
+                    address: info.address.clone(),
+                    port: info.port,
+                    username: info.username.clone(),
+                };
                 cx.new(|cx| {
                     SftpView::new_real(
                         info,
                         prepared,
                         app_event_tx,
-                        journal_dir,
+                        sync_meta,
                         parallel_files,
                         window,
                         cx,
@@ -1915,6 +1939,20 @@ impl LilacApp {
                     message,
                 } => {
                     this.add_toast(*kind, title.clone(), message.clone(), cx);
+                }
+                SftpViewEvent::SyncRecordsChanged => {
+                    this.refresh_sync_records(cx);
+                }
+                SftpViewEvent::RemoteRestoreFinished { result } => {
+                    this.refresh_sync_records(cx);
+                    match result {
+                        Ok(()) => {
+                            this.set_sync_notice(true, "远端数据恢复完成，已写回原始位置。", cx)
+                        }
+                        Err(err) => {
+                            this.set_sync_notice(false, format!("远端数据恢复失败：{err}"), cx)
+                        }
+                    }
                 }
             },
         );
@@ -2102,6 +2140,323 @@ impl LilacApp {
         match self.tabs.get(self.active_tab).map(|t| &t.kind) {
             Some(TabKind::Sftp(view)) => Some(view.clone()),
             _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------ 同步记录 / 传输备份
+
+    /// 打开「同步记录」独立窗口（已打开时刷新并激活）。
+    pub fn open_sync_records_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.sync_records_window {
+            let alive = handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok();
+            if alive {
+                self.refresh_sync_records(cx);
+                return;
+            }
+            self.sync_records_window = None;
+        }
+        let data_dir = self.data_dir.clone();
+        let view = if let Some(view) = &self.sync_records_view {
+            view.update(cx, |view, cx| view.reload(cx));
+            view.clone()
+        } else {
+            let view = cx.new(|cx| SyncRecordsView::new(data_dir, cx));
+            let sub = cx.subscribe(&view, |this, _view, event: &SyncRecordsViewEvent, cx| {
+                this.handle_sync_records_event(event.clone(), cx);
+            });
+            self._subs.push(sub);
+            self.sync_records_view = Some(view.clone());
+            view
+        };
+        let bounds = Bounds::centered(None, size(px(1040.), px(680.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Lilac · 同步记录".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            window_min_size: Some(size(px(820.), px(520.))),
+            app_id: Some("lilac-sync-records".into()),
+            ..Default::default()
+        };
+        let view_for_window = view.clone();
+        let task = gpui_kit::open_window(options, cx, move |_window, _cx| view_for_window.clone());
+        cx.spawn(async move |this, cx| match task.await {
+            Ok((handle, _)) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.sync_records_window = Some(handle);
+                    app.refresh_sync_records(cx);
+                });
+            }
+            Err(err) => tracing::error!("打开同步记录窗口失败: {err:#}"),
+        })
+        .detach();
+        self.refresh_sync_records(cx);
+    }
+
+    fn close_sync_records_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.sync_records_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    /// 重新加载同步记录索引、刷新计数与已打开的同步记录窗口。
+    pub fn refresh_sync_records(&mut self, cx: &mut Context<Self>) {
+        let index = sync_records::load_index(&self.data_dir);
+        self.sync_record_count = index.records.len();
+        if let Some(view) = &self.sync_records_view {
+            view.update(cx, |view, cx| view.reload(cx));
+        }
+        cx.notify();
+    }
+
+    fn set_sync_notice(&self, ok: bool, text: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sync_records_view {
+            let text = text.into();
+            view.update(cx, |view, cx| view.set_notice(ok, text, cx));
+        }
+    }
+
+    fn handle_sync_records_event(&mut self, event: SyncRecordsViewEvent, cx: &mut Context<Self>) {
+        match event {
+            SyncRecordsViewEvent::RestoreFile {
+                record_id,
+                file_index,
+            } => self.restore_sync_file(&record_id, file_index, cx),
+            SyncRecordsViewEvent::RestoreRecord { record_id } => {
+                self.restore_sync_record(&record_id, cx)
+            }
+            SyncRecordsViewEvent::DeleteRecord { record_id } => {
+                self.delete_sync_record(&record_id, cx)
+            }
+        }
+    }
+
+    fn find_sftp_view_for_record(&self, record: &SyncRecord, cx: &App) -> Option<Entity<SftpView>> {
+        for tab in &self.tabs {
+            if let TabKind::Sftp(view) = &tab.kind
+                && view.read(cx).can_restore_remote(record)
+            {
+                return Some(view.clone());
+            }
+        }
+        None
+    }
+
+    fn restore_sync_file(&mut self, record_id: &str, file_index: usize, cx: &mut Context<Self>) {
+        let index = sync_records::load_index(&self.data_dir);
+        let Some(record) = index.records.iter().find(|r| r.id == record_id).cloned() else {
+            self.set_sync_notice(false, "同步记录不存在或已被删除。", cx);
+            return;
+        };
+        let Some(file) = record.files.get(file_index).cloned() else {
+            self.set_sync_notice(false, "备份文件条目不存在。", cx);
+            return;
+        };
+        if !file.backed_up {
+            self.set_sync_notice(false, "该文件在传输前没有已存在的目标文件，无需恢复。", cx);
+            return;
+        }
+        let Some(backup_path) = sync_records::backup_abs_path(&self.data_dir, &record, &file)
+        else {
+            self.set_sync_notice(false, "备份路径缺失，无法恢复。", cx);
+            return;
+        };
+        if !backup_path.is_file() {
+            self.set_sync_notice(
+                false,
+                format!("备份文件不存在：{}", backup_path.display()),
+                cx,
+            );
+            return;
+        }
+        match record.direction {
+            SyncDirection::Download => {
+                match sync_records::restore_local_backup(&self.data_dir, &record, &file) {
+                    Ok(()) => {
+                        let _ = sync_records::mark_file_restored(
+                            &self.data_dir,
+                            &record.id,
+                            file_index,
+                        );
+                        let msg = format!("已恢复「{}」到 {}", file.name, file.target);
+                        self.add_toast(ToastKind::Success, "数据恢复完成", msg.clone(), cx);
+                        self.refresh_sync_records(cx);
+                        self.set_sync_notice(true, msg, cx);
+                    }
+                    Err(err) => {
+                        self.add_toast(ToastKind::Error, "数据恢复失败", err.clone(), cx);
+                        self.set_sync_notice(false, err, cx);
+                    }
+                }
+            }
+            SyncDirection::Upload => {
+                self.dispatch_remote_restore(&record, file_index, &backup_path, cx);
+            }
+        }
+    }
+
+    fn restore_sync_record(&mut self, record_id: &str, cx: &mut Context<Self>) {
+        let index = sync_records::load_index(&self.data_dir);
+        let Some(record) = index.records.iter().find(|r| r.id == record_id).cloned() else {
+            self.set_sync_notice(false, "同步记录不存在或已被删除。", cx);
+            return;
+        };
+        let pending = record.pending_restore_indices();
+        if pending.is_empty() {
+            self.set_sync_notice(
+                false,
+                "这条记录没有需要恢复的备份文件（无覆盖备份或已全部恢复）。",
+                cx,
+            );
+            return;
+        }
+        match record.direction {
+            SyncDirection::Download => {
+                let mut ok_count = 0usize;
+                let mut errors: Vec<String> = Vec::new();
+                for file_index in pending {
+                    let Some(file) = record.files.get(file_index) else {
+                        continue;
+                    };
+                    match sync_records::restore_local_backup(&self.data_dir, &record, file) {
+                        Ok(()) => {
+                            let _ = sync_records::mark_file_restored(
+                                &self.data_dir,
+                                &record.id,
+                                file_index,
+                            );
+                            ok_count += 1;
+                        }
+                        Err(err) => errors.push(err),
+                    }
+                }
+                if errors.is_empty() {
+                    let msg = format!("已恢复 {ok_count} 个本地文件到原始位置。");
+                    self.add_toast(ToastKind::Success, "数据恢复完成", msg.clone(), cx);
+                    self.refresh_sync_records(cx);
+                    self.set_sync_notice(true, msg, cx);
+                } else {
+                    let msg = format!(
+                        "已恢复 {ok_count} 个文件，{} 个失败：{}",
+                        errors.len(),
+                        errors.join("；")
+                    );
+                    self.add_toast(ToastKind::Error, "部分恢复失败", msg.clone(), cx);
+                    self.refresh_sync_records(cx);
+                    self.set_sync_notice(false, msg, cx);
+                }
+            }
+            SyncDirection::Upload => {
+                let Some(view) = self.find_sftp_view_for_record(&record, cx) else {
+                    let msg =
+                        "没有已连接该主机的 SFTP 会话；请先打开该主机的 SFTP 标签页，再回来恢复。";
+                    self.add_toast(ToastKind::Warning, "无法恢复远端文件", msg, cx);
+                    self.set_sync_notice(false, msg, cx);
+                    return;
+                };
+                let mut submitted = 0usize;
+                let mut skipped = 0usize;
+                for file_index in pending {
+                    let Some(file) = record.files.get(file_index) else {
+                        continue;
+                    };
+                    let Some(backup_path) =
+                        sync_records::backup_abs_path(&self.data_dir, &record, file)
+                    else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if !backup_path.is_file() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let rid = record.id.clone();
+                    let remote_path = file.target.clone();
+                    let ok = view.update(cx, |v, cx| {
+                        v.submit_remote_restore(rid, file_index, backup_path, remote_path, cx)
+                    });
+                    if ok {
+                        submitted += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if submitted > 0 {
+                    let msg = if skipped > 0 {
+                        format!(
+                            "已提交 {submitted} 个远端恢复任务（{skipped} 个备份缺失或跳过）；完成后自动更新记录。"
+                        )
+                    } else {
+                        format!("已提交 {submitted} 个远端恢复任务；完成后自动更新记录状态。")
+                    };
+                    self.add_toast(ToastKind::Info, "正在恢复远端数据", msg.clone(), cx);
+                    self.set_sync_notice(true, msg, cx);
+                } else {
+                    let msg = "没有可用的备份文件，或 SFTP 会话当前不可用。";
+                    self.add_toast(ToastKind::Warning, "无法恢复远端文件", msg, cx);
+                    self.set_sync_notice(false, msg, cx);
+                }
+            }
+        }
+    }
+
+    fn dispatch_remote_restore(
+        &mut self,
+        record: &SyncRecord,
+        file_index: usize,
+        backup_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = record.files.get(file_index) else {
+            return;
+        };
+        let Some(view) = self.find_sftp_view_for_record(record, cx) else {
+            let msg = "没有已连接该主机的 SFTP 会话；请先打开该主机的 SFTP 标签页，再回来恢复。";
+            self.add_toast(ToastKind::Warning, "无法恢复远端文件", msg, cx);
+            self.set_sync_notice(false, msg, cx);
+            return;
+        };
+        let record_id = record.id.clone();
+        let local_path = backup_path.to_path_buf();
+        let remote_path = file.target.clone();
+        let ok = view.update(cx, |v, cx| {
+            v.submit_remote_restore(record_id, file_index, local_path, remote_path, cx)
+        });
+        if ok {
+            let msg = format!(
+                "已将「{}」的恢复任务提交到 SFTP 会话，写回 {}。",
+                file.name, file.target
+            );
+            self.add_toast(ToastKind::Info, "正在恢复远端数据", msg.clone(), cx);
+            self.set_sync_notice(true, msg, cx);
+        } else {
+            let msg = "SFTP 会话当前不可用，请等待连接完成后重试。";
+            self.set_sync_notice(false, msg, cx);
+        }
+    }
+
+    fn delete_sync_record(&mut self, record_id: &str, cx: &mut Context<Self>) {
+        match sync_records::remove_record(&self.data_dir, record_id) {
+            Ok(()) => {
+                self.add_toast(
+                    ToastKind::Info,
+                    "同步记录已删除",
+                    "记录及其备份文件已移除，已恢复到目标的文件不受影响。",
+                    cx,
+                );
+                self.refresh_sync_records(cx);
+                self.set_sync_notice(true, "同步记录已删除。", cx);
+            }
+            Err(err) => {
+                self.add_toast(ToastKind::Error, "删除同步记录失败", err.clone(), cx);
+                self.set_sync_notice(false, err, cx);
+            }
         }
     }
 
