@@ -1,0 +1,12 @@
+[package]
+name = "lilac-terminal-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPUI terminal view component for Lilac: renders lilac-term snapshots, handles keyboard/mouse/paste/copy/IME."
+
+[dependencies]
+gpui-kit = { workspace = true }
+lilac-term = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }

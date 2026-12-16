@@ -1,0 +1,4 @@
+HostName=192.0.2.20
+Protocol=telnet
+PortNumber=23
+UserName=admin

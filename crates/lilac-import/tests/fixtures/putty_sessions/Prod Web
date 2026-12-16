@@ -1,0 +1,9 @@
+HostName=alice@web.example.com
+Protocol=ssh
+PortNumber=2222
+UserName=ignored-user
+PublicKeyFile=C:\\Users\\alice\\.ssh\\id_ed25519
+ProxyMethod=2
+ProxyHost=socks.example.com
+ProxyPort=1080
+ProxyUsername=socksuser

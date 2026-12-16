@@ -1,0 +1,27 @@
+[package]
+name = "lilac-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lilac SSH core: connect routes (SOCKS5/HTTP proxy, jump hosts, ProxyCommand), auth, known_hosts, PTY sessions, exec. No UI."
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+russh = { workspace = true }
+serde = { workspace = true }
+zeroize = { workspace = true }
+base64 = { workspace = true }
+# hmac 0.13 uses digest 0.11, matching sha1 0.11 / sha2 0.11.
+sha2 = "0.11"
+hmac = { workspace = true }
+sha1 = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+dirs = { workspace = true }
+async-trait = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+rand = "0.10"
+serde_json = { workspace = true }

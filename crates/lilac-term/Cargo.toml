@@ -1,0 +1,14 @@
+[package]
+name = "lilac-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lilac terminal core: alacritty_terminal wrapper, snapshots, Kitty keyboard protocol, mouse reporting, selection, search, OSC 52. No GPUI dependency."
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+serde = { workspace = true }
+regex = "1"
+
+[dev-dependencies]
+base64 = { workspace = true }

@@ -1,0 +1,5 @@
+[toolchain]
+# Lilac uses edition 2024 and the latest stable Rust toolchain on all platforms
+# (Windows x64 is the primary target; Linux is used for development/verification).
+channel = "stable"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,18 @@
+# Cargo configuration for Lilac.
+#
+# No active [target.*] overrides are required: the verified x86_64-pc-windows-gnu
+# cross path works with rustc's default MinGW linker driver (x86_64-w64-mingw32-gcc),
+# and the native Windows path uses rustc's default MSVC linker. Cargo already passes
+# the target-prefixed gcc to `cc`-based build scripts (ring, rusqlite bundled SQLite).
+#
+# The resulting windows-gnu exe imports only system DLLs (kernel32, user32, d3d11,
+# dxgi, dwrite, dcomp, msvcrt, ...) — no libgcc_s_seh-1.dll / libwinpthread-1.dll —
+# so `+crt-static` is not needed and is intentionally left disabled (enabling it would
+# have to be coordinated with the C compiler flags used by ring/SQLite).
+#
+# If a future dependency needs it, uncomment:
+# [target.x86_64-pc-windows-gnu]
+# rustflags = ["-C", "target-feature=+crt-static"]
+#
+# GPUI shader note for cross builds: set GPUI_SHADERS_DIR=packaging/windows/shaders
+# (scripts/build-windows-cross.sh does this automatically). See docs/build-windows.md.

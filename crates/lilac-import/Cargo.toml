@@ -1,0 +1,21 @@
+[package]
+name = "lilac-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lilac importers: PuTTY (registry/.reg/~/.putty), WinSCP (ini/registry), OpenSSH config/known_hosts, PPK/OpenSSH keys."
+
+[dependencies]
+serde = { workspace = true }
+russh = { workspace = true }
+dirs = { workspace = true }
+base64 = { workspace = true }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
+[dev-dependencies]
+tempfile = "3"
+rand = "0.10"

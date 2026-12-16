@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8C6CFF"/>
+      <stop offset="1" stop-color="#5B38EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+  <!-- Bold white "L" -->
+  <rect x="68" y="58" width="36" height="146" rx="18" fill="#FFFFFF"/>
+  <rect x="68" y="172" width="110" height="32" rx="16" fill="#FFFFFF"/>
+  <!-- Lilac blossom -->
+  <g fill="#F3EFFF" stroke="#FFFFFF" stroke-width="1.5">
+    <circle cx="190" cy="113" r="25"/>
+    <circle cx="151" cy="113" r="25"/>
+    <circle cx="190" cy="74" r="25"/>
+    <circle cx="151" cy="74" r="25"/>
+  </g>
+  <circle cx="170" cy="93" r="16" fill="#B89EFF"/>
+  <circle cx="170" cy="93" r="8" fill="#FFFFFF" fill-opacity="0.85"/>
+</svg>

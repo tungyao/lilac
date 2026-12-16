@@ -1,0 +1,51 @@
+# Global options
+ServerAliveInterval 30
+
+Host *
+  User defaultuser
+  Port 2222
+
+Host web web-alias
+  HostName web.example.com
+  User alice
+  Port 2200
+  IdentityFile ~/.ssh/id_ed25519
+  ProxyJump bastion.example.com
+
+Host multi
+  HostName multi.example.com
+  User bob
+  ProxyJump user1@jump1.example.com:2222,user2@jump2.example.com
+  ProxyCommand ssh -W %h:%p jump
+  Include config.d/*.conf
+
+Host proxy-and-key
+  HostName pj.example.com
+  Port 2222
+  IdentityFile ~/.ssh/id_ecdsa
+  ProxyJump jump.example.com:2200
+  ProxyCommand none
+
+Host quoted
+  HostName quoted.example.com
+  IdentityFile "~/.ssh/my key"
+
+Host alias-only
+  User carol
+
+Host !bad *.example.com
+  User wildcard-user
+
+Match host alias-only
+  User should-not-apply
+
+Host web
+  HostName duplicate.example.com
+
+Host web-alias
+  User override
+
+Host final
+  HostName=final.example.com
+  User=dave
+  Port=2022

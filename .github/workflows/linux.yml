@@ -1,0 +1,74 @@
+name: Linux
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x64:
+    name: Build & test (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install GPUI/ring build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld cmake pkg-config file zip \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libssl-dev libasound2-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+            mesa-vulkan-drivers
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64
+
+      - name: Core crate tests (non-UI)
+        run: cargo test --workspace --exclude lilac --exclude lilac-terminal-view
+
+      - name: Build release
+        run: ./scripts/build-linux.sh --skip-tests --locked
+
+      - name: Smoke-check binary
+        run: |
+          ls -lh dist/
+          file dist/lilac
+          ldd dist/lilac | head -40 || true
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lilac-linux-x64
+          path: |
+            dist/lilac
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: AppImage note
+        # AppImage is intentionally not built here: it needs appimagetool + FUSE (or
+        # --appimage-extract-and-run) plus desktop integration files. The tarball is the
+        # canonical portable Linux artifact; packaging/linux/lilac.desktop + the 256px PNG
+        # icon are ready for an appimagetool release job once signing/release is set up.
+        run: echo "AppImage packaging is documented in docs/build-windows.md (not built in CI)."

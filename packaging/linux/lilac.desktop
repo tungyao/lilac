@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lilac
+GenericName=SSH/SFTP Client
+Comment=Modern PuTTY + WinSCP successor (GPUI + Rust)
+Exec=lilac
+Icon=lilac
+Terminal=false
+Categories=Network;RemoteAccess;FileTransfer;
+Keywords=ssh;sftp;terminal;scp;putty;winscp;
+StartupNotify=true
+StartupWMClass=lilac

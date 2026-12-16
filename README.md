@@ -1,0 +1,115 @@
+# Lilac · SSH / SFTP 工作台
+
+> 现代化的 PuTTY + WinSCP 融合客户端：纯 Rust + GPUI（Zed 的 GPU UI 框架），白紫主题，**Windows x64 优先**，单文件体积约 30 MB（Windows 版便携 zip 13 MB）。
+
+![终端与 SFTP](docs/screenshots/sftp.png)
+
+| 欢迎页 / 快速连接 | 真实 SSH 终端 |
+|---|---|
+| ![welcome](docs/screenshots/welcome.png) | ![terminal](docs/screenshots/terminal.png) |
+
+## 功能
+
+**主机与凭据**
+- 主机树：分组（可折叠）、搜索、多选/右键菜单、快速连接（`user@host[:port]`）、最近连接。
+- 认证：密码 / 共享凭据（私钥或 Agent）/ 无密码；密码登录自动优先 keyboard-interactive（兼容堡垒机），支持 TOTP（RFC 6238）自动应答。
+- 凭据：密码、OpenSSH/PEM/PPK(v2/v3) 私钥、SSH Agent（Unix `SSH_AUTH_SOCK`；Windows OpenSSH agent / Pageant）、Ed25519 现场生成、公钥复制。
+- 迁移导入：PuTTY（`.reg` 导出、`~/.putty/sessions`、Windows 注册表）、WinSCP（INI、Windows 注册表）、OpenSSH `config`、`known_hosts`、私钥文件（含 `.ppk`）；密码不导入。
+
+**SSH（`russh 0.66.2`，最新算法栈）**
+- 现代算法默认启用：`curve25519-sha256`、ML-KEM 后量子混合 KEX、`chacha20-poly1305`、`aes*-gcm`、`aes*-ctr`、ETM MAC、strict-kex、OpenSSH 证书、ML-DSA 主机密钥；可按主机开启旧算法兼容老设备。
+- 连接方式：直连 / SSH 跳板链 / SOCKS5 或 HTTP CONNECT 上游代理（带认证，域名交代理解析）/ ProxyCommand，可组合。
+- 主机密钥校验：Lilac 自有 `known_hosts`（OpenSSH 格式），首次连接弹窗确认 SHA256 指纹，密钥变更强警告。
+- 会话：PTY shell、窗口 resize、keepalive；真实终端内嵌 `alacritty_terminal 0.26` + 自绘 GPUI 视图。
+- 终端能力：真彩/256 色、**Kitty 键盘协议**（Shift+Enter 等）、括号粘贴、SGR 鼠标上报、**OSC 52 只写剪贴板**（opencode / nvim / tmux 复制可用）、仅图片剪贴板时替按 Ctrl+V（Claude Code / Codex / opencode 读图）、字符/词/行/块选择、搜索、IME 输入、OSC 9/777 通知、字号缩放、光标闪烁、焦点上报。
+
+**SFTP（`russh-sftp 4.0.0`）**
+- WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。
+- 传输引擎：32 KiB 分块 × 16 个在途请求流水线、默认 3 文件并行（1–10 可调）、超 100 KiB 文件走 `<name>.filepart` + fsync journal 断点续传、原子改名（`posix-rename`）、失败退避重试、冲突策略（Ask/Overwrite/Skip/Rename/Resume）、进度/速度/ETA 广播。
+- 底部传输队列：逐文件进度条、速度/ETA、取消、清除已完成；每次打开 SFTP 标签使用独立 SSH 连接（不依赖终端）。
+
+**本地加密保险库（`lilac-vault`）**
+- `vault.db`（SQLite）存主机/分组/凭据/转发规则/known_hosts/设置；秘密逐字段加密。
+- 信封加密：随机 256-bit DEK；OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）或主密码（Argon2id m=64MiB t=3 p=1）+ XChaCha20-Poly1305 包裹；每个秘密独立随机 24B nonce + AAD 绑定字段。
+- 首次运行在无钥匙串环境（如无头 Linux）进入「设置主密码」页；支持手动锁定、空闲自动锁定（`Vault::lock` 清零密钥）；忘记主密码不可恢复（界面已明示）。
+
+**界面**
+- GPUI + `gpui-kit 1.0.0`（GPUI 0.3.0 + gpui-component 1.0）：默认 **Lavender Light** 白紫主题（`#FAF8FF` 底 / `#6D4AFF` 主色 / `#EDE7FF` 强调），另有 Lavender Dark 与跟随系统；Lucide 图标按需内嵌（控制体积）。
+- 界面文案：简体中文（集中在 `src/strings.rs`，预留 i18n）。
+
+## 快速开始
+
+### Windows（首要平台）
+
+原生 Windows 10/11 x64（需 VS Build Tools C++ 工作负载 + Windows SDK + Rust stable）：
+
+```powershell
+.\scripts\build-windows.ps1            # 输出 dist\lilac.exe + 便携 zip
+.\target\release\lilac.exe
+```
+
+从 Linux 交叉编译（本仓库已实测，GNU 工具链）：
+
+```bash
+sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+rustup target add x86_64-pc-windows-gnu
+scripts/build-windows-cross.sh --release     # 输出 dist/lilac.exe + dist/lilac-<ver>-windows-x64-portable.zip
+```
+
+> 交叉构建会嵌入预编译的 D3D11 shader（`packaging/windows/shaders/`）、紫白图标、PerMonitorV2/UTF-8/长路径清单。正式发布建议使用原生 Windows 构建 + 代码签名。详见 [`docs/build-windows.md`](docs/build-windows.md)。
+
+### Linux（开发 / 验证平台）
+
+```bash
+sudo apt-get install -y cmake clang pkg-config libfontconfig-dev libfreetype-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+  libvulkan-dev libdbus-1-dev libssl-dev
+cargo run            # 或 scripts/build-linux.sh
+```
+
+- 数据目录：默认平台应用数据目录下的 `lilac`（Windows `%APPDATA%\lilac`，Linux `~/.local/share/lilac`）；可用 `LILAC_DATA_DIR=/path` 覆盖（便携模式）。
+- Linux 需要 Vulkan（无 GPU 可用 Mesa lavapipe）；无显示器开发可用 `Xvfb :99 -screen 0 1440x900x24` + `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`。
+- 本地联调 sshd 脚本：`dev/local_sshd.sh`（`127.0.0.1:2222`，用户 `lilac`，密码 `lilac-test-pass`，密钥在 `/tmp/opencode/sshd/`）。
+
+## 工作区结构
+
+```
+src/                          GPUI 应用（主题、界面、对话框、SSH/SFTP 适配、终端标签）
+crates/lilac-ssh/             SSH 核心：路线/代理/跳板、认证、known_hosts、PTY/exec/SFTP 通道（46 测试）
+crates/lilac-sftp/            SFTP 引擎：分块流水线、并行、续传 journal、队列（40 测试）
+crates/lilac-vault/           加密保险库：SQLite + Argon2id/XChaCha20-Poly1305 + 钥匙串（14 测试）
+crates/lilac-term/            终端内核：alacritty_terminal、Kitty 键盘、鼠标、选择、搜索、OSC 52（19 测试）
+crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、IME、搜索条（22 测试）
+crates/lilac-import/          PuTTY / WinSCP / OpenSSH / PPK 导入（16 测试）
+docs/                         调研、架构契约、各模块 notes、Windows 构建文档、截图
+packaging/ scripts/ .github/ 图标、Windows 清单与 shader、构建脚本、CI
+dev/                          本地 sshd 联调脚本
+```
+
+## 已验证
+
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 40（含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22、`lilac` 应用模型 7，共 **164 项通过**。
+- 构建产物：Windows `dist/lilac.exe` 30,635,520 字节（29.2 MiB，便携 zip 12.9 MB）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
+- 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
+- 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
+
+## 已知限制 / 后续路线
+
+- **端口转发**：规则可增删改并存入保险库，但 `-L/-R/-D` 实际转发引擎尚未实现（界面已提示）。
+- **SFTP 冲突交互**：引擎支持 Ask/Overwrite/Skip/Rename/Resume，界面暂用默认策略（目标存在则跳过），尚无冲突选择弹窗；暂无系统级拖放。
+- **状态栏延迟**：尚未测 RTT，显示“延迟 —”。
+- 暂未包含：本地终端、Telnet/串口、ZMODEM、内置文本编辑器/同步浏览、FIDO2 `sk-*` 安全密钥、Agent 转发开关、自动更新与代码签名。
+- **Windows 真机运行**尚未由本机验证（本机为无显示 Linux，仅完成交叉构建与 Linux/Xvfb 实测）；首次在 Windows 上运行时若遇 GPUI 平台问题请优先按 `docs/build-windows.md` 排障。
+- macOS 未构建/验证。
+
+## 文档
+
+- [`docs/research.md`](docs/research.md) — 方案调研与选型对比
+- [`docs/architecture.md`](docs/architecture.md) — 模块契约与归属
+- [`docs/build-windows.md`](docs/build-windows.md) — Windows 原生与交叉构建、排错
+- [`docs/notes-*.md`](docs) — 各 crate 的 API 与设计说明
+
+## 许可
+
+MIT OR Apache-2.0。

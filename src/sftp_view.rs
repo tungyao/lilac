@@ -1,0 +1,3080 @@
+//! WinSCP Commander 风格的双栏 SFTP 视图。
+//!
+//! - 左：本地面板（真实 `std::fs` 浏览与新建/重命名/删除）
+//! - 右：远程面板（真实 SFTP 会话：`lilac-ssh::open_sftp` + `lilac-sftp`，
+//!   列目录、新建/重命名/删除、分块传输、断点续传与进度队列；未连接目标保留
+//!   内存演示会话作离线回退）
+//! - 中间：上传 / 下载箭头按钮
+//! - 底部：传输队列（逐文件进度条、速度、ETA、取消、清除）
+
+use crate::models::{format_eta, format_size, format_speed, format_timestamp_short};
+use crate::sftp_backend::{RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent};
+use crate::ssh_backend::{PreparedConnection, UiEvent};
+use crate::strings::sftp as S;
+use crate::theme::soft_shadow;
+use crate::toast::ToastKind;
+use crate::widgets::{icon, icon_button, pill};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme, Sizable};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use lilac_sftp::{FileState, TransferId, TransferView};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// 打开 SFTP 标签页所需的会话信息。
+#[derive(Clone, Debug)]
+pub struct SftpSessionInfo {
+    pub host_id: Option<String>,
+    pub title: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    /// 真实连接已就绪时为 false；演示/未连接时为 true。
+    pub demo: bool,
+}
+
+/// SftpView 向父级（LilacApp）发出的通知。
+#[derive(Clone, Debug)]
+pub enum SftpViewEvent {
+    Toast {
+        kind: ToastKind,
+        title: String,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneSide {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferDir {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Debug)]
+struct FileRow {
+    name: String,
+    is_dir: bool,
+    is_symlink: bool,
+    size: u64,
+    modified: Option<i64>,
+    /// 类型 / 权限列文案。
+    type_label: String,
+}
+
+impl FileRow {
+    fn size_label(&self) -> String {
+        if self.is_dir {
+            "—".into()
+        } else {
+            format_size(self.size)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MockNode {
+    is_dir: bool,
+    size: u64,
+    modified: i64,
+    mode: u32,
+}
+
+/// 演示用远端文件系统（扁平路径表）。
+struct MockFs {
+    nodes: BTreeMap<String, MockNode>,
+    demo_user: String,
+    now: i64,
+}
+
+fn normalize_remote(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".into()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn remote_parent(path: &str) -> String {
+    let norm = normalize_remote(path);
+    if norm == "/" {
+        return "/".into();
+    }
+    match norm.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(idx) => norm[..idx].to_string(),
+    }
+}
+
+fn remote_join(dir: &str, name: &str) -> String {
+    let dir = normalize_remote(dir);
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn remote_name(path: &str) -> String {
+    let norm = normalize_remote(path);
+    if norm == "/" {
+        "/".into()
+    } else {
+        norm.rsplit('/').next().unwrap_or(&norm).to_string()
+    }
+}
+
+fn remote_row_to_file_row(row: RemoteEntryRow) -> FileRow {
+    FileRow {
+        name: row.name,
+        is_dir: row.is_dir,
+        is_symlink: row.is_symlink,
+        size: row.size,
+        modified: row.modified_ms,
+        type_label: row.type_label,
+    }
+}
+
+fn mode_label(is_dir: bool, is_symlink: bool, mode: Option<u32>) -> String {
+    let kind = if is_symlink {
+        "链接"
+    } else if is_dir {
+        "文件夹"
+    } else {
+        "文件"
+    };
+    match mode {
+        Some(m) => format!("{kind} {:o}", m & 0o777),
+        None => kind.to_string(),
+    }
+}
+
+impl MockFs {
+    fn demo(username: &str, now: i64) -> Self {
+        let user = if username.trim().is_empty() {
+            "user"
+        } else {
+            username.trim()
+        };
+        let mut fs = Self {
+            nodes: BTreeMap::new(),
+            demo_user: user.to_string(),
+            now,
+        };
+        let h = 3_600_000i64;
+        fs.add_node("/", true, 0, 0o755, now - 200 * h);
+        fs.add_node("/home", true, 0, 0o755, now - 180 * h);
+        fs.add_node("/etc", true, 0, 0o755, now - 180 * h);
+        fs.add_node("/var", true, 0, 0o755, now - 180 * h);
+        fs.add_node("/var/log", true, 0, 0o755, now - 180 * h);
+        fs.add_node("/var/www", true, 0, 0o755, now - 180 * h);
+        fs.add_node("/var/www/html", true, 0, 0o755, now - 180 * h);
+        fs.add_node("/etc/nginx", true, 0, 0o755, now - 120 * h);
+        fs.add_node("/etc/nginx/sites-enabled", true, 0, 0o755, now - 120 * h);
+        fs.add_node("/etc/ssh", true, 0, 0o755, now - 120 * h);
+
+        let home = format!("/home/{user}");
+        fs.add_node(&home, true, 0, 0o750, now - 90 * h);
+        fs.add_node(&format!("{home}/projects"), true, 0, 0o755, now - 48 * h);
+        fs.add_node(
+            &format!("{home}/projects/lilac"),
+            true,
+            0,
+            0o755,
+            now - 5 * h,
+        );
+        fs.add_node(
+            &format!("{home}/projects/api"),
+            true,
+            0,
+            0o755,
+            now - 22 * h,
+        );
+        fs.add_node(&format!("{home}/logs"), true, 0, 0o755, now - 2 * h);
+        fs.add_node(&format!("{home}/backups"), true, 0, 0o755, now - 14 * h);
+        fs.add_node(&format!("{home}/.ssh"), true, 0, 0o700, now - 30 * h);
+
+        fs.add_node(
+            &format!("{home}/projects/lilac/README.md"),
+            false,
+            4_286,
+            0o644,
+            now - 5 * h,
+        );
+        fs.add_node(
+            &format!("{home}/projects/lilac/Cargo.toml"),
+            false,
+            824,
+            0o644,
+            now - 9 * h,
+        );
+        fs.add_node(
+            &format!("{home}/projects/lilac/src"),
+            true,
+            0,
+            0o755,
+            now - 6 * h,
+        );
+        fs.add_node(
+            &format!("{home}/projects/lilac/src/main.rs"),
+            false,
+            18_432,
+            0o644,
+            now - 6 * h,
+        );
+        fs.add_node(
+            &format!("{home}/projects/api/main.rs"),
+            false,
+            12_290,
+            0o644,
+            now - 22 * h,
+        );
+        fs.add_node(
+            &format!("{home}/projects/api/Cargo.toml"),
+            false,
+            512,
+            0o644,
+            now - 22 * h,
+        );
+
+        fs.add_node(
+            &format!("{home}/logs/access.log"),
+            false,
+            2_486_272,
+            0o640,
+            now - 40_000,
+        );
+        fs.add_node(
+            &format!("{home}/logs/error.log"),
+            false,
+            131_072,
+            0o640,
+            now - 3 * h,
+        );
+        fs.add_node(
+            &format!("{home}/logs/deploy.log"),
+            false,
+            36_864,
+            0o640,
+            now - 26 * h,
+        );
+        fs.add_node(
+            &format!("{home}/backups/db-2026-12-15.sql.gz"),
+            false,
+            50_331_648,
+            0o600,
+            now - 16 * h,
+        );
+        fs.add_node(
+            &format!("{home}/backups/www-2026-12-14.tar.gz"),
+            false,
+            125_829_120,
+            0o600,
+            now - 40 * h,
+        );
+        fs.add_node(
+            &format!("{home}/.ssh/authorized_keys"),
+            false,
+            1_228,
+            0o600,
+            now - 60 * h,
+        );
+        fs.add_node(
+            &format!("{home}/.ssh/config"),
+            false,
+            342,
+            0o644,
+            now - 60 * h,
+        );
+        fs.add_node(
+            &format!("{home}/.bashrc"),
+            false,
+            3_776,
+            0o644,
+            now - 80 * h,
+        );
+        fs.add_node(&format!("{home}/.env"), false, 512, 0o600, now - 12 * h);
+        fs.add_node(
+            &format!("{home}/README.md"),
+            false,
+            2_140,
+            0o644,
+            now - 20 * h,
+        );
+        fs.add_node(
+            &format!("{home}/deploy.sh"),
+            false,
+            6_552,
+            0o755,
+            now - 10 * h,
+        );
+
+        fs.add_node("/etc/nginx/nginx.conf", false, 2_896, 0o644, now - 120 * h);
+        fs.add_node(
+            "/etc/nginx/sites-enabled/default",
+            false,
+            1_536,
+            0o644,
+            now - 120 * h,
+        );
+        fs.add_node("/etc/ssh/sshd_config", false, 3_224, 0o644, now - 120 * h);
+        fs.add_node("/var/log/syslog", false, 986_112, 0o640, now - 5_000);
+        fs.add_node(
+            "/var/www/html/index.html",
+            false,
+            1_024,
+            0o644,
+            now - 96 * h,
+        );
+        fs
+    }
+
+    fn add_node(&mut self, path: &str, is_dir: bool, size: u64, mode: u32, modified: i64) {
+        self.nodes.insert(
+            normalize_remote(path),
+            MockNode {
+                is_dir,
+                size,
+                modified,
+                mode,
+            },
+        );
+    }
+
+    fn ensure_parents(&mut self, path: &str) {
+        let mut current = remote_parent(path);
+        let mut chain = Vec::new();
+        while current != "/" {
+            chain.push(current.clone());
+            current = remote_parent(&current);
+        }
+        for dir in chain.into_iter().rev() {
+            self.nodes.entry(dir).or_insert(MockNode {
+                is_dir: true,
+                size: 0,
+                modified: self.now,
+                mode: 0o755,
+            });
+        }
+    }
+
+    fn home(&self) -> String {
+        format!("/home/{}", self.demo_user)
+    }
+
+    fn list(&self, path: &str, show_hidden: bool) -> Result<Vec<FileRow>, String> {
+        let dir = normalize_remote(path);
+        let Some(node) = self.nodes.get(&dir) else {
+            return Err(format!("目录不存在：{dir}"));
+        };
+        if !node.is_dir {
+            return Err(format!("不是目录：{dir}"));
+        }
+        let mut rows: Vec<FileRow> = self
+            .nodes
+            .iter()
+            .filter_map(|(p, n)| {
+                if p == "/" || remote_parent(p) != dir {
+                    return None;
+                }
+                let name = remote_name(p);
+                if !show_hidden && name.starts_with('.') {
+                    return None;
+                }
+                Some(FileRow {
+                    name,
+                    is_dir: n.is_dir,
+                    is_symlink: false,
+                    size: n.size,
+                    modified: Some(n.modified),
+                    type_label: mode_label(n.is_dir, false, Some(n.mode)),
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(rows)
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        let dir = normalize_remote(path);
+        if dir == "/" {
+            return Err("目录已存在。".into());
+        }
+        if self.nodes.contains_key(&dir) {
+            return Err(format!("同名文件或文件夹已存在：{}", remote_name(&dir)));
+        }
+        if let Some(parent) = self.nodes.get(&remote_parent(&dir))
+            && !parent.is_dir
+        {
+            return Err("上级路径不是目录。".into());
+        }
+        self.ensure_parents(&dir);
+        self.add_node(&dir, true, 0, 0o755, self.now);
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &str, new_name: &str) -> Result<String, String> {
+        let from = normalize_remote(from);
+        if from == "/" {
+            return Err("不能重命名根目录。".into());
+        }
+        let new_name = new_name.trim();
+        if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
+            return Err("名称无效。".into());
+        }
+        let to = remote_join(&remote_parent(&from), new_name);
+        if self.nodes.contains_key(&to) {
+            return Err(format!("目标名称已存在：{new_name}"));
+        }
+        let prefix = format!("{from}/");
+        let moved: Vec<(String, MockNode)> = self
+            .nodes
+            .iter()
+            .filter(|(p, _)| *p == &from || p.starts_with(&prefix))
+            .map(|(p, n)| (p.clone(), n.clone()))
+            .collect();
+        for (p, _) in &moved {
+            self.nodes.remove(p);
+        }
+        for (p, node) in moved {
+            let new_path = if p == from {
+                to.clone()
+            } else {
+                format!("{to}/{}", &p[prefix.len()..])
+            };
+            self.nodes.insert(new_path, node);
+        }
+        Ok(to)
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        let path = normalize_remote(path);
+        if path == "/" {
+            return Err("不能删除根目录。".into());
+        }
+        if !self.nodes.contains_key(&path) {
+            return Err("文件或目录不存在。".into());
+        }
+        let prefix = format!("{path}/");
+        self.nodes
+            .retain(|p, _| p != &path && !p.starts_with(&prefix));
+        Ok(())
+    }
+
+    fn add_uploaded_file(&mut self, dir: &str, name: &str, size: u64) {
+        let path = remote_join(dir, name);
+        self.ensure_parents(&path);
+        self.nodes.insert(
+            path,
+            MockNode {
+                is_dir: false,
+                size,
+                modified: self.now,
+                mode: 0o644,
+            },
+        );
+    }
+}
+
+struct PaneState {
+    cwd: String,
+    entries: Vec<FileRow>,
+    selected: Option<usize>,
+    error: Option<String>,
+    path_input: Entity<InputState>,
+}
+
+impl PaneState {
+    fn selected_row(&self) -> Option<&FileRow> {
+        self.selected.and_then(|i| self.entries.get(i))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TransferStatus {
+    Running,
+    Done,
+    Failed(String),
+    Canceled,
+    Skipped,
+}
+
+struct TransferItem {
+    id: u64,
+    direction: TransferDir,
+    name: String,
+    #[allow(dead_code)]
+    source_label: String,
+    dest_label: String,
+    total: u64,
+    transferred: u64,
+    speed_bps: f64,
+    eta_secs: Option<u64>,
+    status: TransferStatus,
+    ticks: u32,
+    mock: bool,
+    batch: Option<TransferId>,
+    file_key: Option<u64>,
+}
+
+impl TransferItem {
+    fn progress(&self) -> f32 {
+        if self.total == 0 {
+            if matches!(self.status, TransferStatus::Done) {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (self.transferred as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+enum SftpDialog {
+    NewFolder {
+        side: PaneSide,
+        input: Entity<InputState>,
+        error: Option<String>,
+    },
+    Rename {
+        side: PaneSide,
+        index: usize,
+        input: Entity<InputState>,
+        error: Option<String>,
+    },
+    Delete {
+        side: PaneSide,
+        index: usize,
+        name: String,
+        is_dir: bool,
+    },
+}
+
+/// 双栏 SFTP 页面实体。
+pub struct SftpView {
+    pub id: String,
+    pub host_id: Option<String>,
+    pub title: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    /// 当前为演示会话（内存远端文件系统 + 模拟传输）。
+    pub demo: bool,
+    local: PaneState,
+    remote: PaneState,
+    mock_fs: MockFs,
+    show_hidden: bool,
+    transfers: Vec<TransferItem>,
+    next_transfer_id: u64,
+    dialog: Option<SftpDialog>,
+    focus_handle: FocusHandle,
+
+    // 真实 SFTP 后端状态
+    worker_tx: Option<UnboundedSender<SftpWorkerCommand>>,
+    real_connecting: bool,
+    real_connected: bool,
+    /// 收到新的远端路径后，在下一次渲染时同步到路径输入框。
+    pending_cwd_sync: bool,
+    last_done_count: usize,
+}
+
+impl EventEmitter<SftpViewEvent> for SftpView {}
+
+pub fn system_time_to_ms(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn now_ms() -> i64 {
+    system_time_to_ms(SystemTime::now())
+}
+
+fn read_local_dir(path: &Path, show_hidden: bool) -> Result<Vec<FileRow>, String> {
+    let read = std::fs::read_dir(path).map_err(|e| format!("无法读取目录：{e}"))?;
+    let mut rows = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let symlink_meta = entry.metadata().ok();
+        let path = entry.path();
+        let link_meta = std::fs::symlink_metadata(&path).ok();
+        let is_symlink = link_meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let meta = symlink_meta.or(link_meta);
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(system_time_to_ms);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.as_ref().map(|m| m.permissions().mode())
+        };
+        #[cfg(not(unix))]
+        let mode: Option<u32> = None;
+        rows.push(FileRow {
+            name,
+            is_dir,
+            is_symlink,
+            size,
+            modified,
+            type_label: mode_label(is_dir, is_symlink, mode),
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(rows)
+}
+
+impl SftpView {
+    pub fn new(info: SftpSessionInfo, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let local_start = std::env::current_dir()
+            .ok()
+            .filter(|p| p.is_dir())
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let local_cwd = local_start.to_string_lossy().to_string();
+        let username = if info.username.trim().is_empty() {
+            "user".into()
+        } else {
+            info.username.clone()
+        };
+        let now = now_ms();
+        let mock_fs = MockFs::demo(&username, now);
+        let remote_cwd = mock_fs.home();
+
+        let local_path_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder(S::PATH_PLACEHOLDER);
+            state = state.default_value(local_cwd.clone());
+            state.submit_on_enter(true)
+        });
+        let remote_path_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder(S::PATH_PLACEHOLDER);
+            state = state.default_value(remote_cwd.clone());
+            state.submit_on_enter(true)
+        });
+
+        let (local_entries, local_error) = match read_local_dir(Path::new(&local_cwd), false) {
+            Ok(rows) => (rows, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let (remote_entries, remote_error) = match mock_fs.list(&remote_cwd, false) {
+            Ok(rows) => (rows, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+
+        Self {
+            id: crate::runtime::next_id("sftp"),
+            host_id: info.host_id,
+            title: info.title,
+            address: info.address,
+            port: info.port,
+            username: info.username,
+            demo: info.demo,
+            local: PaneState {
+                cwd: local_cwd,
+                entries: local_entries,
+                selected: None,
+                error: local_error,
+                path_input: local_path_input,
+            },
+            remote: PaneState {
+                cwd: remote_cwd,
+                entries: remote_entries,
+                selected: None,
+                error: remote_error,
+                path_input: remote_path_input,
+            },
+            mock_fs,
+            show_hidden: false,
+            transfers: Vec::new(),
+            next_transfer_id: 1,
+            dialog: None,
+            focus_handle: cx.focus_handle(),
+            worker_tx: None,
+            real_connecting: false,
+            real_connected: false,
+            pending_cwd_sync: false,
+            last_done_count: 0,
+        }
+    }
+
+    /// 创建连接真实 SSH/SFTP 的视图：后台工作器负责 SSH 连接、SFTP 会话与传输队列。
+    pub fn new_real(
+        info: SftpSessionInfo,
+        prepared: PreparedConnection,
+        app_event_tx: UnboundedSender<UiEvent>,
+        journal_dir: PathBuf,
+        parallel_files: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(info, window, cx);
+        view.demo = false;
+        view.remote.entries.clear();
+        view.remote.cwd = "/".into();
+        view.remote.selected = None;
+        view.remote.error = None;
+        view.real_connecting = true;
+        view.real_connected = false;
+        view.pending_cwd_sync = true;
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SftpWorkerCommand>();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<SftpWorkerEvent>();
+        view.worker_tx = Some(cmd_tx.clone());
+        if let Some(handle) = crate::runtime::handle() {
+            handle.spawn(crate::sftp_backend::run_sftp_worker(
+                prepared,
+                app_event_tx,
+                ev_tx,
+                cmd_rx,
+                journal_dir,
+                parallel_files,
+            ));
+        } else {
+            view.real_connecting = false;
+            view.remote.error = Some("后台运行时未初始化，无法连接 SFTP。".into());
+        }
+
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = ev_rx.recv().await {
+                let alive = this
+                    .update(cx, |view, cx| view.handle_worker_event(event, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        view
+    }
+
+    fn send_worker(&self, command: SftpWorkerCommand) {
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(command);
+        }
+    }
+
+    fn retry_sftp(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            return;
+        }
+        if self.real_connecting {
+            return;
+        }
+        self.real_connecting = true;
+        self.remote.error = None;
+        self.send_worker(SftpWorkerCommand::Retry);
+        cx.notify();
+    }
+
+    fn handle_worker_event(&mut self, event: SftpWorkerEvent, cx: &mut Context<Self>) {
+        match event {
+            SftpWorkerEvent::Connected { home } => {
+                self.real_connecting = false;
+                self.real_connected = true;
+                self.remote.error = None;
+                self.remote.cwd = home;
+                self.remote.selected = None;
+                self.remote.entries.clear();
+                self.pending_cwd_sync = true;
+            }
+            SftpWorkerEvent::ConnectFailed { message } => {
+                self.real_connecting = false;
+                self.real_connected = false;
+                self.remote.entries.clear();
+                self.remote.selected = None;
+                self.remote.error = Some(message);
+            }
+            SftpWorkerEvent::Listing {
+                path,
+                entries,
+                error,
+            } => {
+                if self.real_connected && path == self.remote.cwd {
+                    match error {
+                        Some(err) => {
+                            self.remote.entries.clear();
+                            self.remote.selected = None;
+                            self.remote.error = Some(err);
+                        }
+                        None => {
+                            self.remote.entries =
+                                entries.into_iter().map(remote_row_to_file_row).collect();
+                            self.remote.selected = None;
+                            self.remote.error = None;
+                        }
+                    }
+                }
+            }
+            SftpWorkerEvent::OperationDone {
+                refresh_path,
+                toast,
+            } => {
+                if let Some((kind, title, message)) = toast {
+                    self.emit_toast(kind, title, message, cx);
+                }
+                match refresh_path {
+                    None => {
+                        if self.real_connected {
+                            let path = self.remote.cwd.clone();
+                            self.send_worker(SftpWorkerCommand::ListDir { path });
+                        }
+                    }
+                    Some(path) if !path.is_empty() => {
+                        self.send_worker(SftpWorkerCommand::ListDir { path });
+                    }
+                    _ => {}
+                }
+            }
+            SftpWorkerEvent::Transfers { snapshot } => {
+                self.apply_transfer_snapshot(snapshot, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_transfer_snapshot(&mut self, snapshot: Vec<TransferView>, cx: &mut Context<Self>) {
+        let mut new_items: Vec<TransferItem> = Vec::new();
+        let mut next_id = self.next_transfer_id;
+        let mut completion_toasts: Vec<(bool, String, String)> = Vec::new();
+        let mut any_upload_done = false;
+        let mut any_download_done = false;
+        for view in snapshot {
+            let direction = match view.direction {
+                lilac_sftp::TransferDirection::Upload => TransferDir::Upload,
+                lilac_sftp::TransferDirection::Download => TransferDir::Download,
+            };
+            let dir_label = match direction {
+                TransferDir::Upload => "上传",
+                TransferDir::Download => "下载",
+            };
+            for file in view.files {
+                let existing = self
+                    .transfers
+                    .iter()
+                    .find(|t| t.batch == Some(view.id) && t.file_key == Some(file.file_id.0));
+                let id = existing.map(|t| t.id).unwrap_or_else(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                });
+                let was_finished = existing
+                    .map(|t| !matches!(t.status, TransferStatus::Running))
+                    .unwrap_or(false);
+                let status = match file.state {
+                    FileState::Pending | FileState::Running => TransferStatus::Running,
+                    FileState::Completed => TransferStatus::Done,
+                    FileState::Failed => TransferStatus::Failed(
+                        file.error.clone().unwrap_or_else(|| "传输失败".into()),
+                    ),
+                    FileState::Skipped => TransferStatus::Skipped,
+                    FileState::Cancelled => TransferStatus::Canceled,
+                };
+                if !was_finished {
+                    match &status {
+                        TransferStatus::Done => {
+                            match direction {
+                                TransferDir::Upload => any_upload_done = true,
+                                TransferDir::Download => any_download_done = true,
+                            }
+                            completion_toasts.push((
+                                true,
+                                format!("{dir_label} · {}", file.name),
+                                format!("已完成（{}）", format_size(file.total)),
+                            ));
+                        }
+                        TransferStatus::Failed(err) => completion_toasts.push((
+                            false,
+                            format!("{dir_label} · {}", file.name),
+                            format!("失败：{err}"),
+                        )),
+                        _ => {}
+                    }
+                }
+                new_items.push(TransferItem {
+                    id,
+                    direction,
+                    name: file.name,
+                    source_label: file.source,
+                    dest_label: file.target,
+                    total: file.total.max(1),
+                    transferred: file.transferred,
+                    speed_bps: file.speed_bps,
+                    eta_secs: file.eta_secs,
+                    status,
+                    ticks: 0,
+                    mock: false,
+                    batch: Some(view.id),
+                    file_key: Some(file.file_id.0),
+                });
+            }
+        }
+        self.next_transfer_id = next_id;
+        self.transfers = new_items;
+        let done_count = self
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Done))
+            .count();
+        if any_download_done || done_count > self.last_done_count {
+            self.reload_side(PaneSide::Local);
+            self.last_done_count = done_count;
+        }
+        if any_upload_done && self.real_connected {
+            let path = self.remote.cwd.clone();
+            self.send_worker(SftpWorkerCommand::ListDir { path });
+        }
+        for (ok, title, message) in completion_toasts {
+            self.emit_toast(
+                if ok {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Error
+                },
+                title,
+                message,
+                cx,
+            );
+        }
+    }
+
+    pub fn tab_title(&self) -> String {
+        format!("SFTP · {}", self.title)
+    }
+
+    fn emit_toast(
+        &self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(SftpViewEvent::Toast {
+            kind,
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+
+    // ------------------------------------------------------------ 目录操作
+
+    fn reload_side(&mut self, side: PaneSide) {
+        match side {
+            PaneSide::Local => {
+                let path = PathBuf::from(&self.local.cwd);
+                match read_local_dir(&path, self.show_hidden) {
+                    Ok(rows) => {
+                        self.local.entries = rows;
+                        self.local.error = None;
+                    }
+                    Err(e) => {
+                        self.local.entries.clear();
+                        self.local.error = Some(e);
+                    }
+                }
+                self.local.selected = None;
+            }
+            PaneSide::Remote => {
+                if self.demo {
+                    match self.mock_fs.list(&self.remote.cwd, self.show_hidden) {
+                        Ok(rows) => {
+                            self.remote.entries = rows;
+                            self.remote.error = None;
+                        }
+                        Err(e) => {
+                            self.remote.entries.clear();
+                            self.remote.error = Some(e);
+                        }
+                    }
+                } else if self.real_connected {
+                    let path = self.remote.cwd.clone();
+                    self.send_worker(SftpWorkerCommand::ListDir { path });
+                }
+            }
+        }
+    }
+
+    fn set_cwd(
+        &mut self,
+        side: PaneSide,
+        new_cwd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match side {
+            PaneSide::Local => {
+                self.local.cwd = new_cwd.clone();
+                let input = self.local.path_input.clone();
+                input.update(cx, |state, cx| state.set_value(new_cwd, window, cx));
+                self.reload_side(PaneSide::Local);
+            }
+            PaneSide::Remote => {
+                self.remote.cwd = new_cwd.clone();
+                let input = self.remote.path_input.clone();
+                input.update(cx, |state, cx| state.set_value(new_cwd, window, cx));
+                self.reload_side(PaneSide::Remote);
+            }
+        }
+        cx.notify();
+    }
+
+    fn navigate_to_input(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = match side {
+            PaneSide::Local => self.local.path_input.read(cx).value().to_string(),
+            PaneSide::Remote => self.remote.path_input.read(cx).value().to_string(),
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match side {
+            PaneSide::Local => {
+                let expanded = crate::runtime::expand_tilde(trimmed);
+                let candidate = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    Path::new(&self.local.cwd).join(expanded)
+                };
+                if candidate.is_dir() {
+                    let canonical = candidate
+                        .canonicalize()
+                        .unwrap_or(candidate)
+                        .to_string_lossy()
+                        .to_string();
+                    self.set_cwd(PaneSide::Local, canonical, window, cx);
+                } else {
+                    self.local.error = Some(format!("目录不存在：{}", candidate.display()));
+                    let cwd = self.local.cwd.clone();
+                    let input = self.local.path_input.clone();
+                    input.update(cx, |state, cx| state.set_value(cwd, window, cx));
+                    cx.notify();
+                }
+            }
+            PaneSide::Remote => {
+                let normalized = normalize_remote(trimmed);
+                if self.demo {
+                    let is_dir = self
+                        .mock_fs
+                        .nodes
+                        .get(&normalized)
+                        .map(|n| n.is_dir)
+                        .unwrap_or(false);
+                    if is_dir {
+                        self.set_cwd(PaneSide::Remote, normalized, window, cx);
+                    } else {
+                        self.remote.error = Some(format!("目录不存在：{normalized}"));
+                        let cwd = self.remote.cwd.clone();
+                        let input = self.remote.path_input.clone();
+                        input.update(cx, |state, cx| state.set_value(cwd, window, cx));
+                        cx.notify();
+                    }
+                } else {
+                    self.remote.error = None;
+                    self.set_cwd(PaneSide::Remote, normalized, window, cx);
+                }
+            }
+        }
+    }
+
+    fn go_up(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+        match side {
+            PaneSide::Local => {
+                let cwd = PathBuf::from(&self.local.cwd);
+                if let Some(parent) = cwd.parent() {
+                    let parent = parent.to_string_lossy().to_string();
+                    self.set_cwd(PaneSide::Local, parent, window, cx);
+                }
+            }
+            PaneSide::Remote => {
+                let parent = remote_parent(&self.remote.cwd);
+                if parent != self.remote.cwd {
+                    self.set_cwd(PaneSide::Remote, parent, window, cx);
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        self.reload_side(side);
+        match side {
+            PaneSide::Local => self.local.error = None,
+            PaneSide::Remote => self.remote.error = None,
+        }
+        cx.notify();
+    }
+
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden = !self.show_hidden;
+        self.reload_side(PaneSide::Local);
+        if self.demo {
+            self.reload_side(PaneSide::Remote);
+        }
+        cx.notify();
+    }
+
+    fn select_row(&mut self, side: PaneSide, index: usize, cx: &mut Context<Self>) {
+        match side {
+            PaneSide::Local => self.local.selected = Some(index),
+            PaneSide::Remote => self.remote.selected = Some(index),
+        }
+        cx.notify();
+    }
+
+    fn activate_row(
+        &mut self,
+        side: PaneSide,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = match side {
+            PaneSide::Local => self.local.entries.get(index).cloned(),
+            PaneSide::Remote => self.remote.entries.get(index).cloned(),
+        };
+        let Some(row) = row else { return };
+        if !row.is_dir {
+            self.select_row(side, index, cx);
+            return;
+        }
+        match side {
+            PaneSide::Local => {
+                let next = Path::new(&self.local.cwd).join(&row.name);
+                let next = next
+                    .canonicalize()
+                    .unwrap_or(next)
+                    .to_string_lossy()
+                    .to_string();
+                self.set_cwd(PaneSide::Local, next, window, cx);
+            }
+            PaneSide::Remote => {
+                let next = remote_join(&self.remote.cwd, &row.name);
+                self.set_cwd(PaneSide::Remote, next, window, cx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 新建 / 重命名 / 删除
+
+    fn open_new_folder_dialog(
+        &mut self,
+        side: PaneSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(S::NEW_FOLDER_PLACEHOLDER));
+        self.focus_input(&input, window, cx);
+        self.dialog = Some(SftpDialog::NewFolder {
+            side,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn open_rename_dialog(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(index), Some(name)) = (
+            match side {
+                PaneSide::Local => self.local.selected,
+                PaneSide::Remote => self.remote.selected,
+            },
+            match side {
+                PaneSide::Local => self.local.selected_row().map(|r| r.name.clone()),
+                PaneSide::Remote => self.remote.selected_row().map(|r| r.name.clone()),
+            },
+        ) else {
+            self.emit_toast(
+                ToastKind::Info,
+                S::RENAME_TITLE,
+                "请先选择一个文件或文件夹。",
+                cx,
+            );
+            return;
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(S::RENAME_PLACEHOLDER)
+                .default_value(name)
+        });
+        self.focus_input(&input, window, cx);
+        self.dialog = Some(SftpDialog::Rename {
+            side,
+            index,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn open_delete_dialog(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        let (Some(index), Some(row)) = (
+            match side {
+                PaneSide::Local => self.local.selected,
+                PaneSide::Remote => self.remote.selected,
+            },
+            match side {
+                PaneSide::Local => self.local.selected_row().cloned(),
+                PaneSide::Remote => self.remote.selected_row().cloned(),
+            },
+        ) else {
+            self.emit_toast(
+                ToastKind::Info,
+                S::DELETE_TITLE,
+                "请先选择一个文件或文件夹。",
+                cx,
+            );
+            return;
+        };
+        if side == PaneSide::Remote && self.remote.cwd == "/" && row.name.is_empty() {
+            return;
+        }
+        self.dialog = Some(SftpDialog::Delete {
+            side,
+            index,
+            name: row.name,
+            is_dir: row.is_dir,
+        });
+        cx.notify();
+    }
+
+    fn focus_input(&self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    fn close_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dialog.take().is_some() {
+            let handle = self.focus_handle.clone();
+            // 焦点回到 SftpView 自身，避免输入框保持焦点却不再可见。
+            let _ = handle;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 关闭内部对话框（供应用级 Esc 处理调用）。
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_dialog(cx)
+    }
+
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        match dialog {
+            SftpDialog::NewFolder {
+                side,
+                input,
+                error: _,
+            } => {
+                let name = input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    self.dialog = Some(SftpDialog::NewFolder {
+                        side,
+                        input,
+                        error: Some("请输入文件夹名称。".into()),
+                    });
+                    cx.notify();
+                    return;
+                }
+                if name.contains('/') || name == "." || name == ".." {
+                    self.dialog = Some(SftpDialog::NewFolder {
+                        side,
+                        input,
+                        error: Some("名称不能包含 / 或为 . / ..".into()),
+                    });
+                    cx.notify();
+                    return;
+                }
+                if side == PaneSide::Remote && !self.demo {
+                    if !self.real_connected {
+                        self.emit_toast(
+                            ToastKind::Warning,
+                            S::NEW_FOLDER_TITLE,
+                            "SFTP 尚未连接。",
+                            cx,
+                        );
+                    } else {
+                        let path = remote_join(&self.remote.cwd, &name);
+                        self.send_worker(SftpWorkerCommand::Mkdir { path });
+                    }
+                } else {
+                    let result = match side {
+                        PaneSide::Local => {
+                            let path = Path::new(&self.local.cwd).join(&name);
+                            std::fs::create_dir(&path).map_err(|e| format!("无法创建文件夹：{e}"))
+                        }
+                        PaneSide::Remote => {
+                            let path = remote_join(&self.remote.cwd, &name);
+                            self.mock_fs.mkdir(&path)
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.reload_side(side);
+                            self.emit_toast(
+                                ToastKind::Success,
+                                S::NEW_FOLDER_TITLE,
+                                format!("已创建「{name}」"),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            self.emit_toast(ToastKind::Error, S::NEW_FOLDER_TITLE, e, cx);
+                        }
+                    }
+                }
+            }
+            SftpDialog::Rename {
+                side,
+                index,
+                input,
+                error: _,
+            } => {
+                let new_name = input.read(cx).value().trim().to_string();
+                if new_name.is_empty()
+                    || new_name.contains('/')
+                    || new_name == "."
+                    || new_name == ".."
+                {
+                    self.dialog = Some(SftpDialog::Rename {
+                        side,
+                        index,
+                        input,
+                        error: Some("名称无效。".into()),
+                    });
+                    cx.notify();
+                    return;
+                }
+                let old_name = match side {
+                    PaneSide::Local => self.local.entries.get(index).map(|r| r.name.clone()),
+                    PaneSide::Remote => self.remote.entries.get(index).map(|r| r.name.clone()),
+                };
+                let Some(old_name) = old_name else { return };
+                if old_name == new_name {
+                    cx.notify();
+                    return;
+                }
+                if side == PaneSide::Remote && !self.demo {
+                    if !self.real_connected {
+                        self.emit_toast(ToastKind::Warning, S::RENAME_TITLE, "SFTP 尚未连接。", cx);
+                    } else {
+                        let from = remote_join(&self.remote.cwd, &old_name);
+                        let to = remote_join(&self.remote.cwd, &new_name);
+                        self.send_worker(SftpWorkerCommand::Rename { from, to });
+                    }
+                } else {
+                    let result = match side {
+                        PaneSide::Local => {
+                            let from = Path::new(&self.local.cwd).join(&old_name);
+                            let to = Path::new(&self.local.cwd).join(&new_name);
+                            std::fs::rename(&from, &to).map_err(|e| format!("重命名失败：{e}"))
+                        }
+                        PaneSide::Remote => {
+                            let from = remote_join(&self.remote.cwd, &old_name);
+                            self.mock_fs.rename(&from, &new_name).map(|_| ())
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.reload_side(side);
+                            self.emit_toast(
+                                ToastKind::Success,
+                                S::RENAME_TITLE,
+                                format!("已重命名为「{new_name}」"),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            self.emit_toast(ToastKind::Error, S::RENAME_TITLE, e, cx);
+                        }
+                    }
+                }
+            }
+            SftpDialog::Delete {
+                side,
+                index,
+                name,
+                is_dir,
+            } => {
+                let _ = index;
+                if side == PaneSide::Remote && !self.demo {
+                    if !self.real_connected {
+                        self.emit_toast(ToastKind::Warning, S::DELETE_TITLE, "SFTP 尚未连接。", cx);
+                    } else {
+                        let path = remote_join(&self.remote.cwd, &name);
+                        self.send_worker(SftpWorkerCommand::Remove { path, is_dir });
+                    }
+                } else {
+                    let result = match side {
+                        PaneSide::Local => {
+                            let path = Path::new(&self.local.cwd).join(&name);
+                            let res = if is_dir {
+                                std::fs::remove_dir_all(&path)
+                            } else {
+                                std::fs::remove_file(&path)
+                            };
+                            res.map_err(|e| format!("删除失败：{e}"))
+                        }
+                        PaneSide::Remote => {
+                            let path = remote_join(&self.remote.cwd, &name);
+                            self.mock_fs.remove(&path)
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.reload_side(side);
+                            self.emit_toast(
+                                ToastKind::Success,
+                                S::DELETE_TITLE,
+                                format!("已删除「{name}」"),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            self.emit_toast(ToastKind::Error, S::DELETE_TITLE, e, cx);
+                        }
+                    }
+                }
+            }
+        }
+        // 恢复焦点到根容器，后续 F 键 / 快捷键仍可冒泡到应用。
+        window.blur(cx);
+        cx.notify();
+    }
+
+    /// 处理 SftpView 内部的按键（Esc 关闭内部对话框，Enter 确认）。
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.to_lowercase();
+        let modifiers_clean = !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+            && !ev.keystroke.modifiers.platform;
+        if !modifiers_clean {
+            return;
+        }
+        if key == "enter" {
+            if self.dialog.is_some() {
+                cx.stop_propagation();
+                self.confirm_dialog(window, cx);
+                return;
+            }
+            let local_focused = {
+                let fh = self.local.path_input.read(cx).focus_handle(cx);
+                window.focused(cx).as_ref() == Some(&fh)
+            };
+            let remote_focused = {
+                let fh = self.remote.path_input.read(cx).focus_handle(cx);
+                window.focused(cx).as_ref() == Some(&fh)
+            };
+            if local_focused {
+                cx.stop_propagation();
+                self.navigate_to_input(PaneSide::Local, window, cx);
+            } else if remote_focused {
+                cx.stop_propagation();
+                self.navigate_to_input(PaneSide::Remote, window, cx);
+            }
+        } else if key == "escape" {
+            if self.dialog.is_some() {
+                cx.stop_propagation();
+                self.close_dialog(cx);
+                window.blur(cx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 传输
+
+    fn start_upload(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.local.selected_row().cloned() else {
+            self.emit_toast(ToastKind::Info, S::UPLOAD, S::SELECT_LOCAL_FIRST, cx);
+            return;
+        };
+        let dest_dir = self.remote.cwd.clone();
+        if !self.demo {
+            if !self.real_connected {
+                self.emit_toast(
+                    ToastKind::Warning,
+                    S::UPLOAD,
+                    "SFTP 尚未连接，无法上传。",
+                    cx,
+                );
+                return;
+            }
+            let source_path = Path::new(&self.local.cwd).join(&row.name);
+            // 上传文件或目录到当前远端目录；传输引擎会自动以源名创建目标条目。
+            self.send_worker(SftpWorkerCommand::Upload {
+                sources: vec![source_path],
+                dest_dir,
+            });
+            cx.notify();
+            return;
+        }
+        let source_path = Path::new(&self.local.cwd).join(&row.name);
+        // 目录：递归收集文件（演示模式按文件汇总为多个任务）。
+        let files: Vec<(String, u64)> = if row.is_dir {
+            collect_local_files(&source_path, &row.name)
+        } else {
+            vec![(row.name.clone(), row.size)]
+        };
+        if files.is_empty() {
+            self.emit_toast(ToastKind::Info, S::UPLOAD, "所选文件夹为空。", cx);
+            return;
+        }
+        for (relative, size) in files {
+            let target_dir = if relative.contains('/') {
+                let rel_parent = match relative.rfind('/') {
+                    Some(0) | None => dest_dir.clone(),
+                    Some(idx) => remote_join(&dest_dir, &relative[..idx]),
+                };
+                // 确保远端父目录存在（演示模式）
+                let mut parent = rel_parent.clone();
+                let mut chain = Vec::new();
+                while parent != "/" && parent != dest_dir {
+                    chain.push(parent.clone());
+                    parent = remote_parent(&parent);
+                }
+                for dir in chain.into_iter().rev() {
+                    let _ = self.mock_fs.mkdir(&dir);
+                }
+                rel_parent
+            } else {
+                dest_dir.clone()
+            };
+            let file_name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
+            let target_path = remote_join(&target_dir, &file_name);
+            self.push_transfer(
+                TransferDir::Upload,
+                &file_name,
+                &source_path.display().to_string(),
+                &target_path,
+                size,
+            );
+        }
+        self.drive_transfer(0, cx);
+        let count = self
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Running))
+            .count();
+        self.emit_toast(
+            ToastKind::Info,
+            S::TRANSFER_STARTED_UPLOAD,
+            format!("{count} 个任务正在排队传输"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn start_download(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.remote.selected_row().cloned() else {
+            self.emit_toast(ToastKind::Info, S::DOWNLOAD, S::SELECT_REMOTE_FIRST, cx);
+            return;
+        };
+        let source_path = remote_join(&self.remote.cwd, &row.name);
+        if !self.demo {
+            if !self.real_connected {
+                self.emit_toast(
+                    ToastKind::Warning,
+                    S::DOWNLOAD,
+                    "SFTP 尚未连接，无法下载。",
+                    cx,
+                );
+                return;
+            }
+            self.send_worker(SftpWorkerCommand::Download {
+                sources: vec![source_path],
+                local_dir: PathBuf::from(&self.local.cwd),
+            });
+            cx.notify();
+            return;
+        }
+        let local_dir = Path::new(&self.local.cwd)
+            .join(&row.name)
+            .display()
+            .to_string();
+        let size = if row.is_dir { 0 } else { row.size };
+        self.push_transfer(
+            TransferDir::Download,
+            &row.name,
+            &source_path,
+            &local_dir,
+            size.max(1024),
+        );
+        self.drive_transfer(0, cx);
+        self.emit_toast(
+            ToastKind::Info,
+            S::TRANSFER_STARTED_DOWNLOAD,
+            format!("{} → 本地 {}", row.name, self.local.cwd),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn push_transfer(
+        &mut self,
+        direction: TransferDir,
+        name: &str,
+        source_label: &str,
+        dest_label: &str,
+        total: u64,
+    ) {
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        self.transfers.push(TransferItem {
+            id,
+            direction,
+            name: name.to_string(),
+            source_label: source_label.to_string(),
+            dest_label: dest_label.to_string(),
+            total: total.max(1),
+            transferred: 0,
+            speed_bps: 0.0,
+            eta_secs: None,
+            status: TransferStatus::Running,
+            ticks: 0,
+            mock: self.demo,
+            batch: None,
+            file_key: None,
+        });
+    }
+
+    /// 启动（或确保启动）模拟传输推进任务。
+    /// INTEGRATION(lilac-sftp): 真实模式下改由 `lilac_sftp::TransferManager`
+    /// 的事件流驱动同一份 `TransferItem` 队列。
+    fn drive_transfer(&mut self, id: u64, cx: &mut Context<Self>) {
+        // 只在第一个 running 任务启动时创建驱动循环，循环自动推进所有 running 项。
+        if self
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Running))
+            .count()
+            != 1
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| view.advance_transfers(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let _ = id;
+    }
+
+    /// 推进所有运行中的模拟传输，返回是否仍有运行项。
+    fn advance_transfers(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut finished: Vec<(u64, String, TransferDir, String, bool)> = Vec::new();
+        for item in self.transfers.iter_mut() {
+            if !matches!(item.status, TransferStatus::Running) {
+                continue;
+            }
+            item.ticks += 1;
+            // 大文件慢一些、小文件快一些；确定性递增便于测试。
+            let base_step = (item.total / 22).max(16 * 1024);
+            let jitter = 1.0 + ((item.ticks % 5) as f64) * 0.08;
+            let step = ((base_step as f64) * jitter) as u64;
+            item.transferred = (item.transferred + step).min(item.total);
+            item.speed_bps = step as f64 / 0.12;
+            let remaining = item.total.saturating_sub(item.transferred);
+            item.eta_secs = if item.speed_bps > 1.0 {
+                Some(((remaining as f64) / item.speed_bps).ceil() as u64)
+            } else {
+                None
+            };
+            if item.transferred >= item.total {
+                item.status = TransferStatus::Done;
+                item.speed_bps = 0.0;
+                item.eta_secs = None;
+                finished.push((
+                    item.id,
+                    item.name.clone(),
+                    item.direction,
+                    item.dest_label.clone(),
+                    item.mock,
+                ));
+            }
+        }
+        for (_id, name, direction, dest_label, mock) in finished {
+            match direction {
+                TransferDir::Upload => {
+                    // 演示模式：把文件加入远端内存文件系统。
+                    if mock {
+                        if let Some((dir, file)) = dest_label.rsplit_once('/') {
+                            let dir = if dir.is_empty() { "/" } else { dir };
+                            self.mock_fs.add_uploaded_file(dir, file, 64 * 1024);
+                            self.reload_side(PaneSide::Remote);
+                        }
+                    }
+                }
+                TransferDir::Download => {
+                    if mock {
+                        self.emit_toast(
+                            ToastKind::Success,
+                            S::DONE,
+                            format!("{name} 下载完成（演示会话，未写入本地磁盘）"),
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+        let any_running = self
+            .transfers
+            .iter()
+            .any(|t| matches!(t.status, TransferStatus::Running));
+        cx.notify();
+        any_running
+    }
+
+    fn cancel_transfer(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.demo {
+            if let Some(batch) = self
+                .transfers
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.batch)
+            {
+                self.send_worker(SftpWorkerCommand::CancelBatch { id: batch });
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id)
+            && matches!(item.status, TransferStatus::Running)
+        {
+            item.status = TransferStatus::Canceled;
+            item.speed_bps = 0.0;
+            item.eta_secs = None;
+        }
+        cx.notify();
+    }
+
+    fn cancel_all(&mut self, cx: &mut Context<Self>) {
+        if !self.demo {
+            self.send_worker(SftpWorkerCommand::CancelAll);
+            cx.notify();
+            return;
+        }
+        for item in self.transfers.iter_mut() {
+            if matches!(item.status, TransferStatus::Running) {
+                item.status = TransferStatus::Canceled;
+                item.speed_bps = 0.0;
+                item.eta_secs = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_finished(&mut self, cx: &mut Context<Self>) {
+        if !self.demo {
+            self.send_worker(SftpWorkerCommand::ClearFinished);
+            cx.notify();
+            return;
+        }
+        self.transfers
+            .retain(|t| matches!(t.status, TransferStatus::Running));
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ 渲染
+
+    fn render_pane(
+        &mut self,
+        side: PaneSide,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let dark = theme.is_dark();
+        let (cwd, entries, selected, error, path_input, is_demo_remote) = match side {
+            PaneSide::Local => {
+                let p = &self.local;
+                (
+                    p.cwd.clone(),
+                    p.entries.clone(),
+                    p.selected,
+                    p.error.clone(),
+                    p.path_input.clone(),
+                    false,
+                )
+            }
+            PaneSide::Remote => {
+                let p = &self.remote;
+                (
+                    p.cwd.clone(),
+                    p.entries.clone(),
+                    p.selected,
+                    p.error.clone(),
+                    p.path_input.clone(),
+                    self.demo,
+                )
+            }
+        };
+        let entries = entries;
+        let real_remote = side == PaneSide::Remote && !self.demo;
+        let visible_count = if real_remote && !self.show_hidden {
+            entries.iter().filter(|r| !r.name.starts_with('.')).count()
+        } else {
+            entries.len()
+        };
+        let real_connecting = self.real_connecting;
+        let real_connected = self.real_connected;
+        let show_hidden = self.show_hidden;
+        let side_u: u64 = if side == PaneSide::Remote { 1 } else { 0 };
+
+        // 标题栏
+        let icon_tile_bg = if side == PaneSide::Local {
+            theme.accent
+        } else {
+            theme.primary.opacity(if dark { 0.22 } else { 0.12 })
+        };
+        let icon_tile_fg = if side == PaneSide::Local {
+            theme.accent_foreground
+        } else {
+            theme.primary
+        };
+        let (pane_title, pane_subtitle, pane_icon) = match side {
+            PaneSide::Local => (
+                format!("{} · 本机", S::LOCAL),
+                format!("{visible_count} 项"),
+                IconName::Monitor,
+            ),
+            PaneSide::Remote => (
+                format!("{} · {}", S::REMOTE, self.title),
+                format!(
+                    "{}@{}:{} · {} 项",
+                    if self.username.is_empty() {
+                        "user"
+                    } else {
+                        &self.username
+                    },
+                    self.address,
+                    self.port,
+                    visible_count
+                ),
+                IconName::Server,
+            ),
+        };
+
+        let header = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .h(px(48.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(8.))
+                    .bg(icon_tile_bg)
+                    .child(icon(pane_icon, 15., icon_tile_fg)),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(1.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(pane_title),
+                            )
+                            .when(side == PaneSide::Remote && is_demo_remote, |s| {
+                                s.child(pill(
+                                    S::DEMO_SESSION,
+                                    theme.accent,
+                                    theme.accent_foreground,
+                                ))
+                            })
+                            .when(real_remote, |s| {
+                                let (text, bg, fg) = if real_connected {
+                                    (S::CONNECTED_TO, theme.success.opacity(0.14), theme.success)
+                                } else if real_connecting {
+                                    ("连接中…", theme.warning.opacity(0.16), theme.warning)
+                                } else {
+                                    ("未连接", theme.danger.opacity(0.14), theme.danger)
+                                };
+                                s.child(pill(text, bg, fg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(pane_subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        icon_button(("sftp-up", side_u), IconName::ArrowUp, 15., cx).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.go_up(side, window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(("sftp-refresh", side_u), IconName::RotateCw, 14., cx)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh(side, cx);
+                            })),
+                    )
+                    .child(
+                        icon_button(("sftp-newdir", side_u), IconName::FolderPlus, 15., cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_new_folder_dialog(side, window, cx);
+                            })),
+                    )
+                    .child(
+                        icon_button(("sftp-rename", side_u), IconName::Pencil, 14., cx).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_rename_dialog(side, window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(("sftp-delete", side_u), IconName::Trash, 14., cx).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_delete_dialog(side, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            ("sftp-hidden", side_u),
+                            if show_hidden {
+                                IconName::Eye
+                            } else {
+                                IconName::EyeOff
+                            },
+                            15.,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_hidden(cx);
+                        })),
+                    )
+                    .when(real_remote && !real_connected && !real_connecting, |s| {
+                        s.child(
+                            Button::new(("sftp-retry", side_u))
+                                .xsmall()
+                                .outline()
+                                .icon(IconName::RotateCw)
+                                .label("重试连接")
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_sftp(cx))),
+                        )
+                    }),
+            );
+
+        // 路径栏（可编辑输入 + 面包屑）
+        let crumbs = build_crumbs(side, &cwd);
+        let breadcrumb = div()
+            .h_flex()
+            .items_center()
+            .gap(px(2.))
+            .h(px(28.))
+            .px(px(12.))
+            .flex_shrink_0()
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .children({
+                let mut nodes: Vec<AnyElement> = Vec::new();
+                let count = crumbs.len();
+                for (i, (label, target)) in crumbs.into_iter().enumerate() {
+                    if i > 0 {
+                        nodes.push(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground)
+                                .child(icon(IconName::ChevronRight, 12., theme.muted_foreground))
+                                .into_any_element(),
+                        );
+                    }
+                    let is_last = i + 1 == count;
+                    let target_for_click = target.clone();
+                    let crumb_hover_bg = theme.accent;
+                    nodes.push(
+                        div()
+                            .id(format!("sftp-crumb-{side_u}-{i}"))
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(if is_last {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .when(is_last, |s| s.font_weight(FontWeight::MEDIUM))
+                            .hover(move |s| s.bg(crumb_hover_bg))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| match side {
+                                PaneSide::Local => {
+                                    let target = target_for_click.clone();
+                                    this.set_cwd(PaneSide::Local, target, window, cx);
+                                }
+                                PaneSide::Remote => {
+                                    let target = target_for_click.clone();
+                                    this.set_cwd(PaneSide::Remote, target, window, cx);
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                nodes
+            });
+
+        let path_editor = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .h(px(38.))
+            .flex_shrink_0()
+            .bg(theme.popover)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(icon(IconName::FolderOpen, 13., theme.muted_foreground))
+            .child(div().flex_1().min_w_0().h(px(28.)).child(
+                Input::new(&path_input).small().prefix(icon(
+                    IconName::Folder,
+                    12.,
+                    theme.muted_foreground,
+                )),
+            ));
+
+        // 列头
+        let col_head = div()
+            .h_flex()
+            .items_center()
+            .h(px(28.))
+            .px(px(10.))
+            .flex_shrink_0()
+            .bg(theme.muted.opacity(0.6))
+            .border_b_1()
+            .border_color(theme.border)
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.muted_foreground)
+            .child(div().flex_1().min_w_0().child(S::COL_NAME))
+            .child(div().w(px(72.)).text_right().child(S::COL_SIZE))
+            .child(div().w(px(128.)).text_right().child(S::COL_MODIFIED))
+            .child(div().w(px(92.)).text_right().child(S::COL_TYPE));
+
+        // 文件列表
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(err) = &error {
+            rows.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .mx(px(12.))
+                    .mt(px(12.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme.danger.opacity(0.1))
+                    .text_color(theme.danger)
+                    .text_size(px(12.))
+                    .child(icon(IconName::CircleAlert, 14., theme.danger))
+                    .child(err.clone())
+                    .into_any_element(),
+            );
+        }
+        if real_remote && real_connecting && error.is_none() {
+            rows.push(
+                div()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py(px(36.))
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(icon(IconName::LoaderCircle, 22., theme.primary))
+                    .child("正在连接 SFTP 会话…")
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground.opacity(0.8))
+                            .child("正在建立 SSH 连接并打开 SFTP 子系统"),
+                    )
+                    .into_any_element(),
+            );
+        } else if visible_count == 0 && error.is_none() {
+            rows.push(
+                div()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py(px(36.))
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(if real_remote && !real_connected {
+                        icon(IconName::WifiOff, 22., theme.muted_foreground.opacity(0.6))
+                    } else {
+                        icon(
+                            IconName::FolderOpen,
+                            22.,
+                            theme.muted_foreground.opacity(0.6),
+                        )
+                    })
+                    .child(if real_remote && !real_connected {
+                        "远端未连接，请点击右上角「重试连接」"
+                    } else {
+                        S::EMPTY_DIR
+                    })
+                    .into_any_element(),
+            );
+        }
+        for (idx, row) in entries.iter().enumerate() {
+            if real_remote && !show_hidden && row.name.starts_with('.') {
+                continue;
+            }
+            let is_selected = selected == Some(idx);
+            let row_bg = if is_selected {
+                theme.accent
+            } else {
+                hsla(0., 0., 0., 0.)
+            };
+            let hover_bg = if is_selected {
+                theme.accent
+            } else {
+                theme.muted
+            };
+            let name_color = if is_selected {
+                theme.accent_foreground
+            } else {
+                theme.foreground
+            };
+            let sub_color = if is_selected {
+                theme.accent_foreground.opacity(0.85)
+            } else {
+                theme.muted_foreground
+            };
+            let file_icon = if row.is_dir {
+                IconName::Folder
+            } else if row.is_symlink {
+                IconName::Link
+            } else {
+                icon_for_file(&row.name)
+            };
+            let icon_color = if row.is_dir {
+                if is_selected {
+                    theme.accent_foreground
+                } else {
+                    theme.primary
+                }
+            } else {
+                sub_color
+            };
+            let modified = row
+                .modified
+                .map(format_timestamp_short)
+                .unwrap_or_else(|| "—".into());
+            rows.push(
+                div()
+                    .id(format!("sftp-row-{side_u}-{idx}"))
+                    .h_flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .mx(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(row_bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .overflow_hidden()
+                            .child(icon(file_icon, 14., icon_color))
+                            .child(
+                                div()
+                                    .text_color(name_color)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .when(row.is_dir, |s| s.font_weight(FontWeight::MEDIUM))
+                                    .child(row.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_right()
+                            .text_color(sub_color)
+                            .child(row.size_label()),
+                    )
+                    .child(
+                        div()
+                            .w(px(128.))
+                            .text_right()
+                            .text_color(sub_color)
+                            .child(modified),
+                    )
+                    .child(
+                        div()
+                            .w(px(92.))
+                            .text_right()
+                            .text_color(sub_color)
+                            .child(row.type_label.clone()),
+                    )
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            this.activate_row(side, idx, window, cx);
+                        } else {
+                            this.select_row(side, idx, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let list = div()
+            .id(("sftp-list", side_u))
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py(px(6.))
+            .gap(px(1.))
+            .children(rows);
+
+        // 底部选中信息
+        let selected_text = selected
+            .and_then(|i| entries.get(i))
+            .map(|r| {
+                if r.is_dir {
+                    format!("已选择：{}（文件夹）", r.name)
+                } else {
+                    format!("已选择：{}（{}）", r.name, format_size(r.size))
+                }
+            })
+            .unwrap_or_else(|| {
+                if is_demo_remote {
+                    "双击进入目录 · 演示会话（未连接真实 SFTP）".into()
+                } else if real_remote && !real_connected {
+                    "远端未连接".into()
+                } else if real_remote {
+                    "双击进入目录 · 选中后使用中间箭头传输".into()
+                } else {
+                    "双击进入目录".into()
+                }
+            });
+        let pane_footer = div()
+            .h_flex()
+            .items_center()
+            .h(px(24.))
+            .px(px(12.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_size(px(11.))
+            .text_color(theme.muted_foreground)
+            .child(selected_text);
+
+        div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme.popover)
+            .child(header)
+            .child(breadcrumb)
+            .child(path_editor)
+            .child(col_head)
+            .child(list)
+            .child(pane_footer)
+            .into_any_element()
+    }
+
+    fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let dialog = self.dialog.as_ref()?;
+        let title: String = match dialog {
+            SftpDialog::NewFolder { side, .. } => {
+                format!("{} · {}", S::NEW_FOLDER_TITLE, side_label(*side))
+            }
+            SftpDialog::Rename { side, .. } => {
+                format!("{} · {}", S::RENAME_TITLE, side_label(*side))
+            }
+            SftpDialog::Delete { .. } => S::DELETE_TITLE.to_string(),
+        };
+
+        let body: AnyElement = match dialog {
+            SftpDialog::Delete {
+                side, name, is_dir, ..
+            } => div()
+                .v_flex()
+                .gap_2()
+                .text_size(px(13.))
+                .text_color(theme.foreground)
+                .child(format!(
+                    "确定要删除{}「{name}」吗？",
+                    if *is_dir { "文件夹" } else { "文件" }
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(match side {
+                            PaneSide::Local => "此操作会立即从本地磁盘删除，无法撤销。",
+                            PaneSide::Remote => "此操作会立即从远端删除，无法撤销。",
+                        }),
+                )
+                .into_any_element(),
+            SftpDialog::NewFolder { input, error, .. }
+            | SftpDialog::Rename { input, error, .. } => {
+                let input = input.clone();
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(34.))
+                            .child(Input::new(&input).cleanable(true)),
+                    )
+                    .when_some(error.clone(), |s, err| {
+                        s.child(div().text_size(px(12.)).text_color(theme.danger).child(err))
+                    })
+                    .into_any_element()
+            }
+        };
+
+        let (confirm_label, is_delete) = match dialog {
+            SftpDialog::Delete { .. } => (S::DELETE, true),
+            SftpDialog::NewFolder { .. } => (S::CREATE, false),
+            SftpDialog::Rename { .. } => (S::CONFIRM, false),
+        };
+        let confirm_btn = if is_delete {
+            Button::new("sftp-dialog-confirm").danger().small()
+        } else {
+            Button::new("sftp-dialog-confirm").primary().small()
+        };
+
+        Some(
+            div()
+                .id("sftp-dialog-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_dialog(cx);
+                        window.blur(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_4()
+                        .w(px(400.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow(soft_shadow(theme.is_dark()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    icon_button("sftp-dialog-close", IconName::X, 15., cx)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_dialog(cx);
+                                            window.blur(cx);
+                                        })),
+                                ),
+                        )
+                        .child(body)
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("sftp-dialog-cancel")
+                                        .small()
+                                        .ghost()
+                                        .label(S::CANCEL)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_dialog(cx);
+                                            window.blur(cx);
+                                        })),
+                                )
+                                .child(confirm_btn.label(confirm_label).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.confirm_dialog(window, cx);
+                                    },
+                                ))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_queue(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let running_count = self
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Running))
+            .count();
+        let total_count = self.transfers.len();
+
+        let header = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .h(px(36.))
+            .px(px(14.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(icon(IconName::ArrowDownUp, 14., theme.primary))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(S::QUEUE_TITLE),
+            )
+            .when(total_count > 0, |s| {
+                s.child(pill(
+                    format!("{running_count} 进行中 · {total_count} 总计"),
+                    theme.accent,
+                    theme.accent_foreground,
+                ))
+            })
+            .child(div().flex_1())
+            .when(running_count > 0, |s| {
+                s.child(
+                    Button::new("sftp-cancel-all")
+                        .xsmall()
+                        .ghost()
+                        .label(S::CANCEL_ALL)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_all(cx))),
+                )
+            })
+            .when(
+                self.transfers
+                    .iter()
+                    .any(|t| !matches!(t.status, TransferStatus::Running)),
+                |s| {
+                    s.child(
+                        Button::new("sftp-clear-done")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Eraser)
+                            .label(S::CLEAR_DONE)
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))),
+                    )
+                },
+            );
+
+        let body: AnyElement = if self.transfers.is_empty() {
+            div()
+                .v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground)
+                .child(S::QUEUE_EMPTY)
+                .into_any_element()
+        } else {
+            let items: Vec<AnyElement> = self
+                .transfers
+                .iter()
+                .map(|item| {
+                    let is_running = matches!(item.status, TransferStatus::Running);
+                    let (status_text, status_color) = match &item.status {
+                        TransferStatus::Running => (S::RUNNING.to_string(), theme.primary),
+                        TransferStatus::Done => (S::DONE.to_string(), theme.success),
+                        TransferStatus::Failed(e) => (format!("{}：{e}", S::FAILED), theme.danger),
+                        TransferStatus::Canceled => {
+                            (S::CANCELED.to_string(), theme.muted_foreground)
+                        }
+                        TransferStatus::Skipped => ("已跳过".to_string(), theme.warning),
+                    };
+                    let progress = item.progress();
+                    let percent = (progress * 100.0).round() as u32;
+                    let (dir_icon, dir_color, dir_label) = match item.direction {
+                        TransferDir::Upload => (IconName::ArrowUp, theme.primary, "上传"),
+                        TransferDir::Download => (IconName::ArrowDown, theme.success, "下载"),
+                    };
+                    let stats = if is_running {
+                        format!(
+                            "{} / {} · {} · 剩余 {}",
+                            format_size(item.transferred),
+                            format_size(item.total),
+                            format_speed(item.speed_bps),
+                            format_eta(item.eta_secs)
+                        )
+                    } else if matches!(item.status, TransferStatus::Done) {
+                        format!("{} · {}", format_size(item.total), status_text)
+                    } else {
+                        format!(
+                            "{} / {} · {}",
+                            format_size(item.transferred),
+                            format_size(item.total),
+                            status_text
+                        )
+                    };
+                    let id = item.id;
+                    let cancel_enabled = is_running;
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_3()
+                        .px(px(14.))
+                        .h(px(42.))
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .bg(dir_color.opacity(0.12))
+                                .child(icon(dir_icon, 13., dir_color)),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap(px(1.))
+                                .w(px(190.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(format!("{dir_label} · {}", item.name)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(format!("→ {}", item.dest_label)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(6.))
+                                        .rounded(px(999.))
+                                        .bg(theme.muted)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(progress.clamp(0.0, 1.0)))
+                                                .rounded(px(999.))
+                                                .bg(match item.status {
+                                                    TransferStatus::Running => theme.primary,
+                                                    TransferStatus::Done => theme.success,
+                                                    _ => theme.muted_foreground,
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(38.))
+                                        .text_right()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_running {
+                                            theme.foreground
+                                        } else {
+                                            status_color
+                                        })
+                                        .child(format!("{percent}%")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(240.))
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(stats),
+                        )
+                        .child(
+                            icon_button(("sftp-cancel", id as usize), IconName::X, 13., cx)
+                                .when(!cancel_enabled, |s| s.opacity(0.3))
+                                .when(cancel_enabled, |s| {
+                                    s.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_transfer(id, cx);
+                                    }))
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .id("sftp-queue-list")
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .children(items)
+                .into_any_element()
+        };
+
+        div()
+            .v_flex()
+            .h(px(176.))
+            .flex_shrink_0()
+            .bg(theme.popover)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn side_label(side: PaneSide) -> &'static str {
+    match side {
+        PaneSide::Local => S::LOCAL,
+        PaneSide::Remote => S::REMOTE,
+    }
+}
+
+fn icon_for_file(name: &str) -> IconName {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".rs")
+        || lower.ends_with(".py")
+        || lower.ends_with(".js")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+    {
+        IconName::FileCode
+    } else if lower.ends_with(".zip")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".xz")
+    {
+        IconName::FileArchive
+    } else if lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".conf")
+    {
+        IconName::FileText
+    } else {
+        IconName::File
+    }
+}
+
+/// 构建面包屑：(显示名, 目标路径)。
+fn build_crumbs(side: PaneSide, cwd: &str) -> Vec<(String, String)> {
+    match side {
+        PaneSide::Local => {
+            let path = Path::new(cwd);
+            let mut crumbs: Vec<(String, String)> = Vec::new();
+            let mut current = PathBuf::new();
+            for comp in path.components() {
+                current.push(comp.as_os_str());
+                let label = match comp {
+                    std::path::Component::RootDir => {
+                        if cfg!(windows) {
+                            current.to_string_lossy().to_string()
+                        } else {
+                            "/".into()
+                        }
+                    }
+                    std::path::Component::Prefix(_) => current.to_string_lossy().to_string(),
+                    _ => comp.as_os_str().to_string_lossy().to_string(),
+                };
+                crumbs.push((label, current.to_string_lossy().to_string()));
+            }
+            if crumbs.is_empty() {
+                crumbs.push((cwd.to_string(), cwd.to_string()));
+            }
+            crumbs
+        }
+        PaneSide::Remote => {
+            let norm = normalize_remote(cwd);
+            let mut crumbs = vec![("/".to_string(), "/".to_string())];
+            let mut current = String::new();
+            for part in norm.split('/').filter(|p| !p.is_empty()) {
+                current.push('/');
+                current.push_str(part);
+                crumbs.push((part.to_string(), current.clone()));
+            }
+            crumbs
+        }
+    }
+}
+
+fn collect_local_files(root: &Path, prefix: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    collect_local_files_inner(root, prefix, &mut out, 0);
+    out
+}
+
+fn collect_local_files_inner(
+    root: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, u64)>,
+    depth: usize,
+) {
+    if depth > 8 || out.len() > 200 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel = format!("{prefix}/{name}");
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            collect_local_files_inner(&entry.path(), &rel, out, depth + 1);
+        } else {
+            out.push((rel, meta.len()));
+        }
+    }
+}
+
+impl Focusable for SftpView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SftpView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_cwd_sync {
+            self.pending_cwd_sync = false;
+            let cwd = self.remote.cwd.clone();
+            let input = self.remote.path_input.clone();
+            input.update(cx, |state, cx| state.set_value(cwd, window, cx));
+        }
+        let theme = cx.theme().clone();
+        let title = self.title.clone();
+        let address_line = format!(
+            "{}@{}:{}",
+            if self.username.is_empty() {
+                "user"
+            } else {
+                &self.username
+            },
+            self.address,
+            self.port
+        );
+        let demo = self.demo;
+
+        // 顶部会话信息条
+        let top = div()
+            .h_flex()
+            .items_center()
+            .gap_3()
+            .h(px(44.))
+            .px(px(16.))
+            .flex_shrink_0()
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .rounded(px(8.))
+                    .bg(theme.accent)
+                    .child(icon(IconName::FolderSync, 14., theme.accent_foreground)),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(format!("SFTP · {title}")),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child(address_line),
+            )
+            .child(if demo {
+                pill(S::DEMO_SESSION, theme.accent, theme.accent_foreground)
+            } else if self.real_connected {
+                pill(S::CONNECTED_TO, theme.success.opacity(0.14), theme.success)
+            } else if self.real_connecting {
+                pill("正在连接…", theme.warning.opacity(0.16), theme.warning)
+            } else {
+                pill("未连接", theme.danger.opacity(0.14), theme.danger)
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child("本地 ⇄ 远程 · 双击进入目录 · 选中后使用中间箭头传输"),
+            );
+
+        let local_pane = self.render_pane(PaneSide::Local, window, cx);
+        let remote_pane = self.render_pane(PaneSide::Remote, window, cx);
+
+        let local_has_sel = self.local.selected_row().is_some();
+        let remote_has_sel = self.remote.selected_row().is_some();
+        let running = self
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.status, TransferStatus::Running))
+            .count();
+
+        let mid_upload_bg = if local_has_sel {
+            theme.primary
+        } else {
+            theme.muted
+        };
+        let mid_upload_fg = if local_has_sel {
+            theme.primary_foreground
+        } else {
+            theme.muted_foreground
+        };
+        let mid_download_bg = if remote_has_sel {
+            theme.popover
+        } else {
+            theme.muted
+        };
+        let mid_download_fg = if remote_has_sel {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        let mid_border = theme.border;
+
+        let mid = div()
+            .v_flex()
+            .w(px(56.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(theme.background)
+            .border_l_1()
+            .border_r_1()
+            .border_color(mid_border)
+            .child(
+                div()
+                    .id("sftp-upload")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(34.))
+                            .rounded(px(10.))
+                            .bg(mid_upload_bg)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if local_has_sel {
+                                    s.opacity(0.9)
+                                } else {
+                                    s.opacity(0.7)
+                                }
+                            })
+                            .child(icon(IconName::ArrowRight, 17., mid_upload_fg)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground)
+                            .child("上传"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.start_upload(cx))),
+            )
+            .child(
+                div()
+                    .id("sftp-download")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(34.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(mid_download_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .child(icon(IconName::ArrowLeft, 17., mid_download_fg)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground)
+                            .child("下载"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.start_download(cx))),
+            )
+            .when(running > 0, |s| {
+                s.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(theme.primary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{running} 传输中")),
+                )
+            });
+
+        let panes = div()
+            .h_flex()
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .gap(px(0.))
+            .child(local_pane)
+            .child(mid)
+            .child(remote_pane);
+
+        let queue = self.render_queue(cx);
+        let dialog = self.render_dialog(cx);
+
+        div()
+            .id("sftp-root")
+            .v_flex()
+            .relative()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .bg(theme.background)
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.on_key_down(ev, window, cx);
+            }))
+            .child(top)
+            .child(panes)
+            .child(queue)
+            .children(dialog)
+    }
+}

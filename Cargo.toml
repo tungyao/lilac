@@ -1,0 +1,124 @@
+[package]
+name = "lilac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lilac — a modern, small, GPUI + Rust SSH/SFTP client (PuTTY + WinSCP successor)"
+default-run = "lilac"
+
+[workspace]
+members = [
+    "crates/lilac-ssh",
+    "crates/lilac-sftp",
+    "crates/lilac-vault",
+    "crates/lilac-term",
+    "crates/lilac-import",
+    "crates/lilac-terminal-view",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# UI
+gpui-kit = "1.0.0"
+# SSH / SFTP (latest 2026-12 stack; Windows-first via ring backend)
+russh = { version = "0.66.2", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "cipher-aes-cbc",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+] }
+russh-sftp = "4.0.0"
+alacritty_terminal = "0.26"
+# Async / data
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "process", "signal"] }
+futures = "0.3"
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Storage / crypto
+rusqlite = { version = "0.44", features = ["bundled"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "0.11"
+rand = "0.9"
+zeroize = { version = "1", features = ["derive"] }
+keyring = "4.2"
+sha2 = "0.10"
+hmac = "0.13"
+sha1 = "0.11"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+# Local crates
+lilac-ssh = { path = "crates/lilac-ssh" }
+lilac-sftp = { path = "crates/lilac-sftp" }
+lilac-vault = { path = "crates/lilac-vault" }
+lilac-term = { path = "crates/lilac-term" }
+lilac-import = { path = "crates/lilac-import" }
+lilac-terminal-view = { path = "crates/lilac-terminal-view" }
+
+[dependencies]
+gpui-kit = { workspace = true }
+lilac-ssh = { workspace = true }
+lilac-sftp = { workspace = true }
+lilac-vault = { workspace = true }
+lilac-term = { workspace = true }
+lilac-import = { workspace = true }
+lilac-terminal-view = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = { workspace = true }
+dirs = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+base64 = { workspace = true }
+russh = { workspace = true }
+rand = "0.10"
+async-trait = "0.1"
+
+[build-dependencies]
+# Embeds the Windows icon + application manifest (PerMonitorV2 DPI, Common Controls v6,
+# UTF-8 code page, longPathAware) into lilac.exe. Only runs for Windows targets; see build.rs.
+winresource = "0.1"
+
+[profile.dev]
+debug = "limited"
+
+# Optimize the rendering stack even in debug builds, as gpui-kit recommends.
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+cosmic-text = { opt-level = 3 }
+taffy = { opt-level = 3 }
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+alacritty_terminal = { opt-level = 3 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
