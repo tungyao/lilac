@@ -3184,6 +3184,8 @@ impl LilacApp {
                 let border_color = theme.border;
                 div()
                     .id(("toast", id as usize))
+                    // 拦截命中测试，避免点击 Toast（尤其关闭按钮）时穿透到下层工具栏按钮。
+                    .occlude()
                     .h_flex()
                     .items_start()
                     .gap_3()
@@ -3246,8 +3248,10 @@ impl LilacApp {
         Some(
             div()
                 .id("toast-stack")
+                .occlude()
                 .absolute()
-                .top(px(98.))
+                // 放在右下角（状态栏上方），避开标题栏与 SFTP 顶部「同步浏览 / 传输备份」开关。
+                .bottom(px(40.))
                 .right(px(16.))
                 .v_flex()
                 .gap_2()
