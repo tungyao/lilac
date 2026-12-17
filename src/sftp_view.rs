@@ -8,7 +8,7 @@
 //! - 底部：传输队列（逐文件进度条、速度、ETA、取消、清除）
 
 use crate::models::{format_eta, format_size, format_speed, format_timestamp_short};
-use crate::sftp_backend::{RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent};
+use crate::sftp_backend::{ChecksumFileResult, RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent};
 use crate::ssh_backend::{PreparedConnection, UiEvent};
 use crate::strings::sftp as S;
 use crate::sync_records::{SyncRecord, SyncSessionMeta};
@@ -16,15 +16,19 @@ use crate::theme::soft_shadow;
 use crate::toast::ToastKind;
 use crate::widgets::{icon, icon_button, pill, switch_track};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use lilac_sftp::{FileState, TransferId, TransferView};
+use lilac_sftp::{ChecksumAlgorithm, ChecksumHasher, FileState, TransferId, TransferView};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -609,6 +613,96 @@ enum SftpDialog {
         /// (名称, 是否为目录)
         items: Vec<(String, bool)>,
     },
+    Checksum(ChecksumDialogState),
+}
+
+#[derive(Clone)]
+struct ChecksumDialogState {
+    side: PaneSide,
+    algorithm: ChecksumAlgorithm,
+    /// (显示名称, 本地或远端路径)
+    files: Vec<(String, String)>,
+    results: Vec<ChecksumFileResult>,
+    loading: bool,
+    request_id: u64,
+}
+
+#[derive(Clone)]
+struct SftpContextMenu {
+    side: PaneSide,
+    /// 相对 SftpView 根容器的坐标。
+    position: Point<Pixels>,
+    /// `Some` 表示在文件行上右键；`None` 表示空白处右键。
+    row: Option<usize>,
+}
+
+#[derive(Clone)]
+enum SftpDragPayload {
+    Local {
+        paths: Vec<PathBuf>,
+        name: String,
+        count: usize,
+    },
+    Remote {
+        paths: Vec<String>,
+        name: String,
+        count: usize,
+    },
+}
+
+impl SftpDragPayload {
+    fn preview_label(&self) -> String {
+        match self {
+            SftpDragPayload::Local { name, count, .. } => {
+                if *count > 1 {
+                    format!("上传 {count} 项到远端")
+                } else {
+                    format!("上传 {name}")
+                }
+            }
+            SftpDragPayload::Remote { name, count, .. } => {
+                if *count > 1 {
+                    format!("下载 {count} 项到本地")
+                } else {
+                    format!("下载 {name}")
+                }
+            }
+        }
+    }
+
+    fn upload(&self) -> bool {
+        matches!(self, SftpDragPayload::Local { .. })
+    }
+}
+
+struct SftpDragPreview {
+    label: String,
+    upload: bool,
+}
+
+impl Render for SftpDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let icon_name = if self.upload {
+            IconName::Upload
+        } else {
+            IconName::Download
+        };
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(theme.primary)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.primary_foreground)
+            .shadow(soft_shadow(theme.is_dark()))
+            .child(icon(icon_name, 13., theme.primary_foreground))
+            .child(self.label.clone())
+    }
 }
 
 /// 双栏 SFTP 页面实体。
@@ -634,6 +728,9 @@ pub struct SftpView {
     transfers: Vec<TransferItem>,
     next_transfer_id: u64,
     dialog: Option<SftpDialog>,
+    context_menu: Option<SftpContextMenu>,
+    checksum_request_seq: u64,
+    root_bounds: Rc<Cell<Bounds<Pixels>>>,
     focus_handle: FocusHandle,
 
     // 真实 SFTP 后端状态
@@ -701,6 +798,105 @@ fn read_local_dir(path: &Path, show_hidden: bool) -> Result<Vec<FileRow>, String
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(rows)
+}
+
+fn checksum_local_file(path: &Path, algorithm: ChecksumAlgorithm) -> Result<(String, u64), String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("无法打开文件 {}：{e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取文件信息 {}：{e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("不是普通文件。".into());
+    }
+    let mut hasher = ChecksumHasher::new(algorithm);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件失败 {}：{e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        total += read as u64;
+    }
+    Ok((hasher.finalize_hex(), total))
+}
+
+fn checksum_local_files(
+    files: Vec<(String, PathBuf)>,
+    algorithm: ChecksumAlgorithm,
+) -> Vec<ChecksumFileResult> {
+    files
+        .into_iter()
+        .map(|(name, path)| match checksum_local_file(&path, algorithm) {
+            Ok((digest, size)) => ChecksumFileResult {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                size: Some(size),
+                digest: Some(digest),
+                error: None,
+            },
+            Err(err) => ChecksumFileResult {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                size: None,
+                digest: None,
+                error: Some(err),
+            },
+        })
+        .collect()
+}
+
+fn sftp_context_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon_name: IconName,
+    danger: bool,
+    shortcut: Option<&'static str>,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let fg = if danger {
+        theme.danger
+    } else {
+        theme.foreground
+    };
+    let hover_bg = if danger {
+        theme.danger.opacity(0.1)
+    } else {
+        theme.accent
+    };
+    div()
+        .id(id)
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .h(px(32.))
+        .px(px(9.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg))
+        .child(icon(icon_name, 14., fg))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+        .when_some(shortcut, |s, hint| {
+            s.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
+            )
+        })
 }
 
 impl SftpView {
@@ -772,6 +968,9 @@ impl SftpView {
             transfers: Vec::new(),
             next_transfer_id: 1,
             dialog: None,
+            context_menu: None,
+            checksum_request_seq: 0,
+            root_bounds: Rc::new(Cell::new(Bounds::default())),
             focus_handle: cx.focus_handle(),
             worker_tx: None,
             real_connecting: false,
@@ -933,6 +1132,13 @@ impl SftpView {
                     Err(err) => self.emit_toast(ToastKind::Error, "数据恢复失败", err.clone(), cx),
                 }
                 cx.emit(SftpViewEvent::RemoteRestoreFinished { result });
+            }
+            SftpWorkerEvent::ChecksumFinished {
+                request_id,
+                algorithm: _,
+                results,
+            } => {
+                self.finish_checksum(request_id, results, cx);
             }
         }
         cx.notify();
@@ -1583,6 +1789,235 @@ impl SftpView {
         window.focus(&handle, cx);
     }
 
+    // ------------------------------------------------------------ 右键菜单 / 校验值
+
+    fn context_menu_position(&self, window_pos: Point<Pixels>) -> Point<Pixels> {
+        let bounds = self.root_bounds.get();
+        let local_x = window_pos.x - bounds.origin.x;
+        let local_y = window_pos.y - bounds.origin.y;
+        let max_x = (bounds.size.width - px(238.)).max(px(4.));
+        let max_y = (bounds.size.height - px(420.)).max(px(4.));
+        point(
+            local_x.max(px(4.)).min(max_x),
+            local_y.max(px(4.)).min(max_y),
+        )
+    }
+
+    fn open_row_context_menu(
+        &mut self,
+        side: PaneSide,
+        index: usize,
+        window_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let exists = match side {
+            PaneSide::Local => index < self.local.entries.len(),
+            PaneSide::Remote => index < self.remote.entries.len(),
+        };
+        if !exists {
+            return;
+        }
+        self.active_side = side;
+        let position = self.context_menu_position(window_pos);
+        let pane = match side {
+            PaneSide::Local => &mut self.local,
+            PaneSide::Remote => &mut self.remote,
+        };
+        if !pane.selected.contains(&index) {
+            pane.selected.clear();
+            pane.selected.insert(index);
+            pane.anchor = Some(index);
+        }
+        self.context_menu = Some(SftpContextMenu {
+            side,
+            position,
+            row: Some(index),
+        });
+        cx.notify();
+    }
+
+    fn open_pane_context_menu(
+        &mut self,
+        side: PaneSide,
+        window_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_side = side;
+        let position = self.context_menu_position(window_pos);
+        self.context_menu = Some(SftpContextMenu {
+            side,
+            position,
+            row: None,
+        });
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.emit_toast(ToastKind::Success, "已复制", "内容已写入系统剪贴板。", cx);
+    }
+
+    fn copy_selected_paths(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        let rows = match side {
+            PaneSide::Local => self.local.selected_rows(),
+            PaneSide::Remote => self.remote.selected_rows(),
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = rows
+            .into_iter()
+            .map(|(_, row)| match side {
+                PaneSide::Local => Path::new(&self.local.cwd)
+                    .join(&row.name)
+                    .to_string_lossy()
+                    .into_owned(),
+                PaneSide::Remote => remote_join(&self.remote.cwd, &row.name),
+            })
+            .collect();
+        self.copy_to_clipboard(paths.join("\n"), cx);
+    }
+
+    fn start_checksum(
+        &mut self,
+        side: PaneSide,
+        algorithm: ChecksumAlgorithm,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = match side {
+            PaneSide::Local => self.local.selected_rows(),
+            PaneSide::Remote => self.remote.selected_rows(),
+        };
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut skipped_dirs = 0usize;
+        for (_, row) in rows {
+            if row.is_dir {
+                skipped_dirs += 1;
+                continue;
+            }
+            let path = match side {
+                PaneSide::Local => Path::new(&self.local.cwd)
+                    .join(&row.name)
+                    .to_string_lossy()
+                    .into_owned(),
+                PaneSide::Remote => remote_join(&self.remote.cwd, &row.name),
+            };
+            files.push((row.name, path));
+        }
+        if files.is_empty() {
+            self.emit_toast(
+                ToastKind::Info,
+                S::CHECKSUM_TITLE,
+                if skipped_dirs > 0 {
+                    "文件夹不支持计算校验值，请选择文件。"
+                } else {
+                    "请先选择要计算校验值的文件。"
+                },
+                cx,
+            );
+            return;
+        }
+        if side == PaneSide::Remote {
+            if self.demo {
+                self.emit_toast(
+                    ToastKind::Warning,
+                    S::CHECKSUM_TITLE,
+                    "演示会话不包含真实远端文件内容，无法计算校验值；请连接真实 SFTP 主机。",
+                    cx,
+                );
+                return;
+            }
+            if !self.real_connected {
+                self.emit_toast(
+                    ToastKind::Warning,
+                    S::CHECKSUM_TITLE,
+                    "SFTP 尚未连接，无法计算校验值。",
+                    cx,
+                );
+                return;
+            }
+        }
+        self.context_menu = None;
+        self.checksum_request_seq += 1;
+        let request_id = self.checksum_request_seq;
+        self.dialog = Some(SftpDialog::Checksum(ChecksumDialogState {
+            side,
+            algorithm,
+            files: files.clone(),
+            results: Vec::new(),
+            loading: true,
+            request_id,
+        }));
+        match side {
+            PaneSide::Local => {
+                let files_bg: Vec<(String, PathBuf)> = files
+                    .iter()
+                    .map(|(name, path)| (name.clone(), PathBuf::from(path)))
+                    .collect();
+                let error_files = files;
+                if let Some(handle) = crate::runtime::handle() {
+                    cx.spawn(async move |this, cx| {
+                        let results = match handle
+                            .spawn_blocking(move || checksum_local_files(files_bg, algorithm))
+                            .await
+                        {
+                            Ok(results) => results,
+                            Err(err) => error_files
+                                .into_iter()
+                                .map(|(name, path)| ChecksumFileResult {
+                                    name,
+                                    path,
+                                    size: None,
+                                    digest: None,
+                                    error: Some(format!("校验任务异常中止：{err}")),
+                                })
+                                .collect(),
+                        };
+                        let _ = this.update(cx, |view, cx| {
+                            view.finish_checksum(request_id, results, cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    let results = checksum_local_files(files_bg, algorithm);
+                    self.finish_checksum(request_id, results, cx);
+                }
+            }
+            PaneSide::Remote => {
+                self.send_worker(SftpWorkerCommand::Checksum {
+                    request_id,
+                    files,
+                    algorithm,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_checksum(
+        &mut self,
+        request_id: u64,
+        results: Vec<ChecksumFileResult>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(SftpDialog::Checksum(state)) = self.dialog.as_mut()
+            && state.request_id == request_id
+        {
+            state.results = results;
+            state.loading = false;
+            cx.notify();
+        }
+    }
+
     fn close_dialog(&mut self, cx: &mut Context<Self>) -> bool {
         if self.dialog.take().is_some() {
             let handle = self.focus_handle.clone();
@@ -1595,8 +2030,12 @@ impl SftpView {
         }
     }
 
-    /// 关闭内部对话框（供应用级 Esc 处理调用）。
+    /// 关闭内部浮层（右键菜单优先，其次对话框），供应用级 Esc 处理调用。
     pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
         self.close_dialog(cx)
     }
 
@@ -1734,6 +2173,10 @@ impl SftpView {
                     }
                 }
             }
+            SftpDialog::Checksum(_) => {
+                cx.notify();
+                return;
+            }
             SftpDialog::Delete { side, items } => {
                 if items.is_empty() {
                     cx.notify();
@@ -1835,7 +2278,11 @@ impl SftpView {
                 self.navigate_to_input(PaneSide::Remote, window, cx);
             }
         } else if key == "escape" {
-            if self.dialog.is_some() {
+            if self.context_menu.is_some() {
+                cx.stop_propagation();
+                self.context_menu = None;
+                cx.notify();
+            } else if self.dialog.is_some() {
                 cx.stop_propagation();
                 self.close_dialog(cx);
                 window.blur(cx);
@@ -1850,18 +2297,27 @@ impl SftpView {
     // ------------------------------------------------------------ 传输
 
     fn start_upload(&mut self, cx: &mut Context<Self>) {
-        let rows: Vec<FileRow> = self
+        let local_cwd = self.local.cwd.clone();
+        let sources: Vec<PathBuf> = self
             .local
             .selected_rows()
             .into_iter()
-            .map(|(_, row)| row)
+            .map(|(_, row)| Path::new(&local_cwd).join(row.name))
             .collect();
-        if rows.is_empty() {
+        let dest_dir = self.remote.cwd.clone();
+        self.upload_local_paths(sources, dest_dir, cx);
+    }
+
+    fn upload_local_paths(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
             self.emit_toast(ToastKind::Info, S::UPLOAD, S::SELECT_LOCAL_FIRST, cx);
             return;
         }
-        let dest_dir = self.remote.cwd.clone();
-        let local_cwd = self.local.cwd.clone();
         if !self.demo {
             if !self.real_connected {
                 self.emit_toast(
@@ -1872,28 +2328,36 @@ impl SftpView {
                 );
                 return;
             }
-            let sources: Vec<PathBuf> = rows
-                .iter()
-                .map(|row| Path::new(&local_cwd).join(&row.name))
-                .collect();
+            let local_dir = sources
+                .first()
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(&self.local.cwd));
             let backup = self.backup_enabled;
             self.send_worker(SftpWorkerCommand::Upload {
                 sources,
                 dest_dir,
-                local_dir: PathBuf::from(&local_cwd),
+                local_dir,
                 backup,
             });
             cx.notify();
             return;
         }
         let mut started = 0usize;
-        for row in rows {
-            let source_path = Path::new(&local_cwd).join(&row.name);
-            // 目录：递归收集文件（演示模式按文件汇总为多个任务）。
-            let files: Vec<(String, u64)> = if row.is_dir {
-                collect_local_files(&source_path, &row.name)
+        for source in sources {
+            let Some(root_name) = source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            let files: Vec<(String, u64)> = if source.is_dir() {
+                collect_local_files(&source, &root_name)
             } else {
-                vec![(row.name.clone(), row.size)]
+                match std::fs::metadata(&source) {
+                    Ok(meta) => vec![(root_name.clone(), meta.len())],
+                    Err(_) => Vec::new(),
+                }
             };
             if files.is_empty() {
                 continue;
@@ -1904,7 +2368,6 @@ impl SftpView {
                         Some(0) | None => dest_dir.clone(),
                         Some(idx) => remote_join(&dest_dir, &relative[..idx]),
                     };
-                    // 确保远端父目录存在（演示模式）
                     let mut parent = rel_parent.clone();
                     let mut chain = Vec::new();
                     while parent != "/" && parent != dest_dir {
@@ -1923,7 +2386,7 @@ impl SftpView {
                 self.push_transfer(
                     TransferDir::Upload,
                     &file_name,
-                    &source_path.display().to_string(),
+                    &source.display().to_string(),
                     &target_path,
                     size,
                 );
@@ -1950,18 +2413,27 @@ impl SftpView {
     }
 
     fn start_download(&mut self, cx: &mut Context<Self>) {
-        let rows: Vec<FileRow> = self
+        let remote_cwd = self.remote.cwd.clone();
+        let sources: Vec<String> = self
             .remote
             .selected_rows()
             .into_iter()
-            .map(|(_, row)| row)
+            .map(|(_, row)| remote_join(&remote_cwd, &row.name))
             .collect();
-        if rows.is_empty() {
+        let local_dir = PathBuf::from(&self.local.cwd);
+        self.download_remote_paths(sources, local_dir, cx);
+    }
+
+    fn download_remote_paths(
+        &mut self,
+        sources: Vec<String>,
+        local_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
             self.emit_toast(ToastKind::Info, S::DOWNLOAD, S::SELECT_REMOTE_FIRST, cx);
             return;
         }
-        let remote_cwd = self.remote.cwd.clone();
-        let local_cwd = self.local.cwd.clone();
         if !self.demo {
             if !self.real_connected {
                 self.emit_toast(
@@ -1972,42 +2444,80 @@ impl SftpView {
                 );
                 return;
             }
-            let sources: Vec<String> = rows
-                .iter()
-                .map(|row| remote_join(&remote_cwd, &row.name))
-                .collect();
+            let remote_dir = self.remote.cwd.clone();
             let backup = self.backup_enabled;
             self.send_worker(SftpWorkerCommand::Download {
                 sources,
-                local_dir: PathBuf::from(&local_cwd),
-                remote_dir: remote_cwd,
+                local_dir,
+                remote_dir,
                 backup,
             });
             cx.notify();
             return;
         }
         let mut started = 0usize;
-        for row in rows {
-            let source_path = remote_join(&remote_cwd, &row.name);
-            let local_dir = Path::new(&local_cwd).join(&row.name).display().to_string();
-            let size = if row.is_dir { 0 } else { row.size };
-            self.push_transfer(
-                TransferDir::Download,
-                &row.name,
-                &source_path,
-                &local_dir,
-                size.max(1024),
-            );
+        for source in sources {
+            let name = remote_name(&source);
+            let size = self
+                .mock_fs
+                .nodes
+                .get(&normalize_remote(&source))
+                .map(|node| node.size)
+                .unwrap_or(0);
+            let dest = local_dir.join(&name).display().to_string();
+            self.push_transfer(TransferDir::Download, &name, &source, &dest, size.max(1024));
             started += 1;
         }
+        if started == 0 {
+            self.emit_toast(ToastKind::Info, S::DOWNLOAD, "没有可下载的项目。", cx);
+            return;
+        }
+        let local_display = local_dir.display().to_string();
         self.drive_transfer(0, cx);
         self.emit_toast(
             ToastKind::Info,
             S::TRANSFER_STARTED_DOWNLOAD,
-            format!("{started} 个项目 → 本地 {local_cwd}"),
+            format!("{started} 个项目 → 本地 {local_display}"),
             cx,
         );
         cx.notify();
+    }
+
+    fn handle_internal_drop(
+        &mut self,
+        dest_side: PaneSide,
+        payload: SftpDragPayload,
+        dir_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        match (dest_side, payload) {
+            (PaneSide::Remote, SftpDragPayload::Local { paths, .. }) => {
+                let dest_dir = match dir_name {
+                    Some(name) => remote_join(&self.remote.cwd, &name),
+                    None => self.remote.cwd.clone(),
+                };
+                self.upload_local_paths(paths, dest_dir, cx);
+            }
+            (PaneSide::Local, SftpDragPayload::Remote { paths, .. }) => {
+                let local_dir = match dir_name {
+                    Some(name) => Path::new(&self.local.cwd).join(name),
+                    None => PathBuf::from(&self.local.cwd),
+                };
+                self.download_remote_paths(paths, local_dir, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn upload_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() || self.dialog.is_some() {
+            return;
+        }
+        let dest_dir = self.remote.cwd.clone();
+        self.upload_local_paths(paths, dest_dir, cx);
     }
 
     fn push_transfer(
@@ -2625,6 +3135,39 @@ impl SftpView {
                 .modified
                 .map(format_timestamp_short)
                 .unwrap_or_else(|| "—".into());
+            let drag_payload = if side == PaneSide::Local {
+                let paths: Vec<PathBuf> = if selected.contains(&idx) && selected.len() > 1 {
+                    selected
+                        .iter()
+                        .filter_map(|i| entries.get(*i).map(|r| Path::new(&cwd).join(&r.name)))
+                        .collect()
+                } else {
+                    vec![Path::new(&cwd).join(&row.name)]
+                };
+                let count = paths.len();
+                SftpDragPayload::Local {
+                    paths,
+                    name: row.name.clone(),
+                    count,
+                }
+            } else {
+                let paths: Vec<String> = if selected.contains(&idx) && selected.len() > 1 {
+                    selected
+                        .iter()
+                        .filter_map(|i| entries.get(*i).map(|r| remote_join(&cwd, &r.name)))
+                        .collect()
+                } else {
+                    vec![remote_join(&cwd, &row.name)]
+                };
+                let count = paths.len();
+                SftpDragPayload::Remote {
+                    paths,
+                    name: row.name.clone(),
+                    count,
+                }
+            };
+            let row_name_for_drop = row.name.clone();
+            let row_is_dir = row.is_dir;
             rows.push(
                 div()
                     .id(format!("sftp-row-{side_u}-{idx}"))
@@ -2638,6 +3181,28 @@ impl SftpView {
                     .bg(row_bg)
                     .hover(move |s| s.bg(hover_bg))
                     .text_size(px(12.))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_row_context_menu(side, idx, ev.position, cx);
+                        }),
+                    )
+                    .on_drag(drag_payload, |payload, _, _, cx| {
+                        let label = payload.preview_label();
+                        let upload = payload.upload();
+                        cx.new(|_| SftpDragPreview { label, upload })
+                    })
+                    .when(row_is_dir, |s| {
+                        s.on_drop(cx.listener(move |this, payload: &SftpDragPayload, _, cx| {
+                            this.handle_internal_drop(
+                                side,
+                                payload.clone(),
+                                Some(row_name_for_drop.clone()),
+                                cx,
+                            );
+                        }))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -2696,6 +3261,13 @@ impl SftpView {
             .overflow_y_scroll()
             .py(px(6.))
             .gap(px(1.))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_pane_context_menu(side, ev.position, cx);
+                }),
+            )
             .children(rows);
 
         // 底部选中信息
@@ -2719,13 +3291,13 @@ impl SftpView {
                 format_size(bytes)
             )
         } else if is_demo_remote {
-            "双击进入目录 · Ctrl/Shift 多选 · Ctrl+A 全选 · 演示会话".into()
+            "双击进入 · 右键菜单 · 拖到对侧传输 · 演示会话".into()
         } else if real_remote && !real_connected {
             "远端未连接".into()
         } else if real_remote {
-            "双击进入目录 · Ctrl/Shift 多选 · Ctrl+A 全选 · 中间箭头传输".into()
+            "双击进入 · 右键菜单（校验值等）· 拖到对侧下载 · 中间箭头传输".into()
         } else {
-            "双击进入目录 · Ctrl/Shift 多选 · Ctrl+A 全选".into()
+            "双击进入 · 右键菜单 · 拖到对侧上传 · Ctrl+A 全选".into()
         };
         let pane_footer = div()
             .h_flex()
@@ -2740,12 +3312,31 @@ impl SftpView {
             .text_color(theme.muted_foreground)
             .child(selected_text);
 
+        let drop_bg = theme.accent.opacity(if dark { 0.16 } else { 0.10 });
         div()
             .v_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .bg(theme.popover)
+            .drag_over::<SftpDragPayload>(move |style, payload, _, _| {
+                let accepts = matches!(
+                    (side, payload),
+                    (PaneSide::Remote, SftpDragPayload::Local { .. })
+                        | (PaneSide::Local, SftpDragPayload::Remote { .. })
+                );
+                if accepts { style.bg(drop_bg) } else { style }
+            })
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                if side == PaneSide::Remote {
+                    style.bg(drop_bg)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, payload: &SftpDragPayload, _, cx| {
+                this.handle_internal_drop(side, payload.clone(), None, cx);
+            }))
             .child(header)
             .child(breadcrumb)
             .child(path_editor)
@@ -2755,7 +3346,494 @@ impl SftpView {
             .into_any_element()
     }
 
+    // ------------------------------------------------------------ 浮层：SFTP 右键菜单 / 校验值
+
+    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.clone()?;
+        if self.dialog.is_some() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let side = menu.side;
+        let rows = match side {
+            PaneSide::Local => self.local.selected_rows(),
+            PaneSide::Remote => self.remote.selected_rows(),
+        };
+        let title = if menu.row.is_some() {
+            if rows.len() == 1 {
+                rows[0].1.name.clone()
+            } else {
+                format!("已选 {} 项", rows.len())
+            }
+        } else {
+            side_label(side).to_string()
+        };
+        let subtitle = if menu.row.is_none() {
+            "右键菜单".to_string()
+        } else if rows.len() == 1 {
+            let row = &rows[0].1;
+            format!(
+                "{} · {}",
+                side_label(side),
+                if row.is_dir {
+                    "文件夹".to_string()
+                } else {
+                    format_size(row.size)
+                }
+            )
+        } else {
+            format!("{} · 已选 {} 项", side_label(side), rows.len())
+        };
+
+        let mut card = div()
+            .id("sftp-context-menu")
+            .absolute()
+            .left(menu.position.x)
+            .top(menu.position.y)
+            .w(px(228.))
+            .v_flex()
+            .gap(px(1.))
+            .p(px(6.))
+            .bg(theme.popover)
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border)
+            .shadow(soft_shadow(theme.is_dark()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(1.))
+                    .px(px(9.))
+                    .pt(px(6.))
+                    .pb(px(7.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(subtitle),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(theme.border).my(px(3.)));
+
+        if menu.row.is_some() {
+            match side {
+                PaneSide::Local => {
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-upload",
+                            S::UPLOAD_TO_REMOTE,
+                            IconName::Upload,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            this.start_upload(cx);
+                        })),
+                    );
+                }
+                PaneSide::Remote => {
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-download",
+                            S::DOWNLOAD_TO_LOCAL,
+                            IconName::Download,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            this.start_download(cx);
+                        })),
+                    );
+                }
+            }
+            card = card.child(div().h(px(1.)).bg(theme.border).my(px(3.)));
+            for (id, label, algorithm) in [
+                ("sftp-ctx-md5", S::CHECKSUM_MD5, ChecksumAlgorithm::Md5),
+                ("sftp-ctx-sha1", S::CHECKSUM_SHA1, ChecksumAlgorithm::Sha1),
+                (
+                    "sftp-ctx-sha256",
+                    S::CHECKSUM_SHA256,
+                    ChecksumAlgorithm::Sha256,
+                ),
+            ] {
+                card = card.child(
+                    sftp_context_item(id, label, IconName::Hash, false, None, cx).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.start_checksum(side, algorithm, cx);
+                        }),
+                    ),
+                );
+            }
+            card = card
+                .child(div().h(px(1.)).bg(theme.border).my(px(3.)))
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-rename",
+                        S::RENAME,
+                        IconName::Pencil,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.open_rename_dialog(side, window, cx);
+                    })),
+                )
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-delete",
+                        S::DELETE,
+                        IconName::Trash,
+                        true,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.open_delete_dialog(side, cx);
+                    })),
+                )
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-copy-path",
+                        S::COPY_PATH,
+                        IconName::Copy,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.copy_selected_paths(side, cx);
+                    })),
+                );
+        } else {
+            card = card
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-refresh",
+                        S::REFRESH,
+                        IconName::RefreshCw,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.refresh(side, cx);
+                    })),
+                )
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-new-folder",
+                        S::NEW_FOLDER,
+                        IconName::FolderPlus,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.open_new_folder_dialog(side, window, cx);
+                    })),
+                )
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-select-all",
+                        "全选",
+                        IconName::ListChecks,
+                        false,
+                        Some("Ctrl+A"),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.select_all(side, cx);
+                    })),
+                );
+        }
+
+        Some(
+            div()
+                .id("sftp-context-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn render_checksum_dialog(
+        &mut self,
+        d: ChecksumDialogState,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let algorithm_label = d.algorithm.label();
+        let title = format!(
+            "{} · {} · {}",
+            S::CHECKSUM_TITLE,
+            side_label(d.side),
+            algorithm_label
+        );
+        let file_count = d.files.len();
+
+        let body: AnyElement = if d.loading {
+            div()
+                .v_flex()
+                .items_center()
+                .gap_3()
+                .py(px(20.))
+                .child(icon(IconName::LoaderCircle, 24., theme.primary))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(format!(
+                            "正在计算 {file_count} 个文件的 {algorithm_label} 校验值…"
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.muted_foreground)
+                        .text_center()
+                        .child("远端文件通过 SFTP 分块流式读取，不会先下载到本地磁盘。"),
+                )
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("sftp-checksum-results")
+                .v_flex()
+                .gap_2()
+                .max_h(px(340.))
+                .overflow_y_scroll();
+            if d.results.is_empty() {
+                list = list.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.muted_foreground)
+                        .child("没有计算结果。"),
+                );
+            }
+            for (index, result) in d.results.iter().enumerate() {
+                let mut item = div()
+                    .v_flex()
+                    .gap_1()
+                    .p(px(10.))
+                    .rounded(px(9.))
+                    .bg(theme.muted.opacity(0.45))
+                    .child({
+                        let mut head = div().h_flex().items_center().gap_2().child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(result.name.clone()),
+                        );
+                        if let Some(size) = result.size {
+                            head = head.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format_size(size)),
+                            );
+                        }
+                        head
+                    });
+                if let Some(digest) = &result.digest {
+                    let digest_copy = digest.clone();
+                    item = item.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.foreground)
+                                    .whitespace_normal()
+                                    .child(digest.clone()),
+                            )
+                            .child(
+                                icon_button(
+                                    ("sftp-checksum-copy", index as u64),
+                                    IconName::Copy,
+                                    13.,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.copy_to_clipboard(digest_copy.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    );
+                } else if let Some(err) = &result.error {
+                    item = item.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.danger)
+                            .whitespace_normal()
+                            .child(err.clone()),
+                    );
+                }
+                list = list.child(item);
+            }
+            list.into_any_element()
+        };
+
+        let all_text = if d.loading {
+            String::new()
+        } else {
+            d.results
+                .iter()
+                .filter_map(|r| {
+                    r.digest
+                        .as_ref()
+                        .map(|digest| format!("{digest}  {algorithm_label}  {}", r.name))
+                })
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                )
+        };
+
+        let footer = div()
+            .h_flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .w_full()
+            .when(!all_text.is_empty(), |s| {
+                let all_text = all_text.clone();
+                s.child(
+                    Button::new("sftp-checksum-copy-all")
+                        .small()
+                        .outline()
+                        .icon(IconName::Copy)
+                        .label(S::COPY_ALL)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_to_clipboard(all_text.clone(), cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("sftp-dialog-cancel")
+                    .small()
+                    .ghost()
+                    .label(S::CLOSE)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_dialog(cx);
+                        window.blur(cx);
+                    })),
+            );
+
+        Some(
+            div()
+                .id("sftp-dialog-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_dialog(cx);
+                        window.blur(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_4()
+                        .w(px(560.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow(soft_shadow(theme.is_dark()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(IconName::Hash, 16., theme.primary))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(title),
+                                        ),
+                                )
+                                .child(
+                                    icon_button("sftp-dialog-close", IconName::X, 15., cx)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_dialog(cx);
+                                            window.blur(cx);
+                                        })),
+                                ),
+                        )
+                        .child(body)
+                        .child(footer),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(SftpDialog::Checksum(d)) = self.dialog.as_ref() {
+            let d = d.clone();
+            return self.render_checksum_dialog(d, cx);
+        }
         let theme = cx.theme().clone();
         let dialog = self.dialog.as_ref()?;
         let title: String = match dialog {
@@ -2766,6 +3844,7 @@ impl SftpView {
                 format!("{} · {}", S::RENAME_TITLE, side_label(*side))
             }
             SftpDialog::Delete { .. } => S::DELETE_TITLE.to_string(),
+            SftpDialog::Checksum(_) => unreachable!("checksum dialog handled above"),
         };
 
         let body: AnyElement = match dialog {
@@ -2841,12 +3920,14 @@ impl SftpView {
                     })
                     .into_any_element()
             }
+            SftpDialog::Checksum(_) => unreachable!("checksum dialog handled above"),
         };
 
         let (confirm_label, is_delete) = match dialog {
             SftpDialog::Delete { .. } => (S::DELETE, true),
             SftpDialog::NewFolder { .. } => (S::CREATE, false),
             SftpDialog::Rename { .. } => (S::CONFIRM, false),
+            SftpDialog::Checksum(_) => unreachable!("checksum dialog handled above"),
         };
         let confirm_btn = if is_delete {
             Button::new("sftp-dialog-confirm").danger().small()
@@ -3592,7 +4673,9 @@ impl Render for SftpView {
             .child(remote_pane);
 
         let queue = self.render_queue(cx);
+        let context_menu = self.render_context_menu(cx);
         let dialog = self.render_dialog(cx);
+        let root_bounds = self.root_bounds.clone();
 
         div()
             .id("sftp-root")
@@ -3603,12 +4686,60 @@ impl Render for SftpView {
             .min_h_0()
             .bg(theme.background)
             .track_focus(&self.focus_handle)
+            .on_prepaint(move |bounds, _, _| root_bounds.set(bounds))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.upload_external_paths(paths.paths().to_vec(), cx);
+            }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.on_key_down(ev, window, cx);
             }))
             .child(top)
             .child(panes)
             .child(queue)
+            .children(context_menu)
             .children(dialog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChecksumAlgorithm, checksum_local_files};
+
+    #[test]
+    fn local_checksum_files_known_vectors_and_errors() {
+        let dir = std::env::temp_dir().join(crate::runtime::next_id("lilac-checksum-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let abc = dir.join("abc.txt");
+        std::fs::write(&abc, b"abc").unwrap();
+        let missing = dir.join("missing.txt");
+
+        let md5 = checksum_local_files(
+            vec![
+                ("abc.txt".into(), abc.clone()),
+                ("missing.txt".into(), missing),
+            ],
+            ChecksumAlgorithm::Md5,
+        );
+        assert_eq!(md5.len(), 2);
+        assert_eq!(
+            md5[0].digest.as_deref(),
+            Some("900150983cd24fb0d6963f7d28e17f72")
+        );
+        assert_eq!(md5[0].size, Some(3));
+        assert!(md5[0].error.is_none());
+        assert!(md5[1].digest.is_none());
+        assert!(md5[1].error.as_deref().unwrap().contains("无法打开文件"));
+
+        let sha1 = checksum_local_files(vec![("abc".into(), abc.clone())], ChecksumAlgorithm::Sha1);
+        assert_eq!(
+            sha1[0].digest.as_deref(),
+            Some("a9993e364706816aba3e25717850c26c9cd0d89d")
+        );
+        let sha256 = checksum_local_files(vec![("abc".into(), abc)], ChecksumAlgorithm::Sha256);
+        assert_eq!(
+            sha256[0].digest.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -216,6 +216,15 @@ pub mod sftp {
     pub const DELETE: &str = "删除";
     pub const UPLOAD: &str = "上传 →";
     pub const DOWNLOAD: &str = "← 下载";
+    pub const UPLOAD_TO_REMOTE: &str = "上传到远端";
+    pub const DOWNLOAD_TO_LOCAL: &str = "下载到本地";
+    pub const COPY_PATH: &str = "复制路径";
+    pub const CHECKSUM_TITLE: &str = "计算校验值";
+    pub const CHECKSUM_MD5: &str = "计算 MD5";
+    pub const CHECKSUM_SHA1: &str = "计算 SHA-1";
+    pub const CHECKSUM_SHA256: &str = "计算 SHA-256";
+    pub const COPY_ALL: &str = "复制全部";
+    pub const CLOSE: &str = "关闭";
     pub const HIDDEN: &str = "显示隐藏文件";
     pub const PATH_PLACEHOLDER: &str = "输入路径并回车跳转";
     pub const COL_NAME: &str = "名称";

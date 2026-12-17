@@ -291,10 +291,10 @@ CARGO_TARGET_DIR=/tmp/opencode/target-win ./scripts/build-windows-cross.sh --rel
 
 | 项目 | 结果 |
 |---|---|
-| 构建耗时（增量重编译 `lilac-terminal-view` + root 并链接；含 Tab 补全与无主密码锁定修复） | 1m24s |
-| `dist/lilac.exe` | **31,354,368 bytes（29.90 MiB）** |
-| 便携 zip `dist/lilac-0.1.0-windows-x64-portable.zip` | 13,147,647 bytes（12.54 MiB，含 exe + README.md） |
-| SHA-256 (`lilac.exe`) | `48a0db538131c051cdafc4d53e267d3a07356d2315eee39d0b02ec0bcc03fb21` |
+| 构建耗时（增量重编译 `md-5` + `lilac-sftp` + root 并链接；含 SFTP 校验值/右键菜单/拖拽传输） | 1m30s |
+| `dist/lilac.exe` | **31,552,512 bytes（30.09 MiB）** |
+| 便携 zip `dist/lilac-0.1.0-windows-x64-portable.zip` | 13,219,305 bytes（12.61 MiB，含 exe + README.md） |
+| SHA-256 (`lilac.exe`) | `7e5e404fcaa14d9dd42750f25183b701583812fe0f9bdca7652de51fa7a8f3c5` |
 | PE | `PE32+ executable (GUI) x86-64, for MS Windows, 11 sections`（`windows_subsystem = "windows"`，无控制台窗口） |
 | 导入 DLL | 全部为 Windows 系统 DLL（kernel32/user32/gdi32/d3d11/dxgi/dwrite/dcomp/dwmapi/comctl32/ole32/crypt32/secur32/ws2_32/msvcrt 等），无 MinGW 运行库 DLL |
 

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{LimitsValues, ServerControl, connect_client, default_config, test_bytes};
-use lilac_sftp::{EntryKind, SftpError};
+use lilac_sftp::{ChecksumAlgorithm, EntryKind, SftpError};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -118,6 +118,80 @@ async fn client_file_operations_roundtrip() {
             | Err(SftpError::Status { .. })
             | Err(SftpError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn client_streaming_checksums_and_errors() {
+    let root = tempdir().unwrap();
+    let journal = tempdir().unwrap();
+    let control = ServerControl::new();
+    let client = connect_client(root.path(), control, default_config(journal.path()))
+        .await
+        .unwrap();
+
+    client.write_file("/abc.txt", b"abc", None).await.unwrap();
+    client.write_file("/empty.bin", &[], None).await.unwrap();
+    let big = test_bytes(200_000, 11);
+    client.write_file("/big.bin", &big, None).await.unwrap();
+
+    assert_eq!(
+        client
+            .checksum_file("/abc.txt", ChecksumAlgorithm::Md5)
+            .await
+            .unwrap(),
+        "900150983cd24fb0d6963f7d28e17f72"
+    );
+    assert_eq!(
+        client
+            .checksum_file("/abc.txt", ChecksumAlgorithm::Sha1)
+            .await
+            .unwrap(),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+    assert_eq!(
+        client
+            .checksum_file("/abc.txt", ChecksumAlgorithm::Sha256)
+            .await
+            .unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        client
+            .checksum_file("/empty.bin", ChecksumAlgorithm::Md5)
+            .await
+            .unwrap(),
+        "d41d8cd98f00b204e9800998ecf8427e"
+    );
+
+    for algorithm in [
+        ChecksumAlgorithm::Md5,
+        ChecksumAlgorithm::Sha1,
+        ChecksumAlgorithm::Sha256,
+    ] {
+        let mut hasher = lilac_sftp::ChecksumHasher::new(algorithm);
+        for chunk in big.chunks(4096) {
+            hasher.update(chunk);
+        }
+        let expected = hasher.finalize_hex();
+        assert_eq!(
+            client.checksum_file("/big.bin", algorithm).await.unwrap(),
+            expected
+        );
+    }
+
+    // Directories and missing paths fail cleanly.
+    assert!(
+        client
+            .checksum_file("/", ChecksumAlgorithm::Md5)
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .checksum_file("/missing.bin", ChecksumAlgorithm::Md5)
+            .await
+            .is_err()
+    );
 }
 
 fn controller_is_dir(path: std::path::PathBuf) -> bool {

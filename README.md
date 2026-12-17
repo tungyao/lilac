@@ -28,6 +28,8 @@
 **SFTP（`russh-sftp 4.0.0`）**
 - WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。
 - **多选 / 全选**：单击单选、Ctrl/Cmd+单击切换、Shift+单击连选；面板顶部「全选」按钮与 `Ctrl+A`，底部显示已选数量与文件总大小；上传 / 下载 / 批量删除均对所选全部项目生效。
+- **右键菜单**：文件行右键可选择上传 / 下载、计算 **MD5 / SHA-1 / SHA-256** 校验值（本地文件流式计算；远端文件经 SFTP 分块读取流式计算，不先落盘、不阻塞传输队列；结果窗口显示大小与摘要，可逐项或全部复制）、重命名、删除、复制路径；空白处右键可刷新、新建文件夹、全选。
+- **拖拽传输**：本地文件/文件夹行拖到远端面板或远端目录行即上传，远端文件/文件夹行拖到本地面板或本地目录行即下载（支持多选与目录递归，高亮目标面板并显示拖拽预览）；从系统文件管理器拖入 SFTP 标签页即上传到当前远端目录。
 - **同步浏览**：顶部开关；在任一侧进入子目录、返回上级、点击面包屑或输入路径时，另一侧自动跟随相同的相对路径（本地不存在的目标会保持原地）。
 - **传输备份**：顶部开关（默认开启）；上传 / 下载前自动把**将被覆盖的目标端文件**备份到本地 `<data_dir>/sync-records/records/<id>/`（上传备份远端旧文件、下载备份本地旧文件），并写入同步记录索引；开启备份时覆盖写入，关闭时保持“目标存在则跳过”策略。
 - **同步记录窗口**：标题栏「同步记录」图标（带记录数角标）打开独立窗口，查看每次传输的主机/方向/目录/文件清单/备份大小，可单文件或整条记录「恢复」（本地备份直接写回；远端备份通过当前已连接的同主机 SFTP 会话写回原始路径），也可删除记录及备份。
@@ -88,7 +90,7 @@ cargo run            # 或 scripts/build-linux.sh
 ```
 src/                          GPUI 应用（主题、界面、对话框、SSH/SFTP 适配、终端标签、同步记录窗口）
 crates/lilac-ssh/             SSH 核心：路线/代理/跳板、认证、known_hosts、PTY/exec/SFTP 通道（46 测试）
-crates/lilac-sftp/            SFTP 引擎：分块流水线、并行、续传 journal、队列（40 测试）
+crates/lilac-sftp/            SFTP 引擎：分块流水线、并行、续传 journal、队列、流式校验值（41 测试）
 crates/lilac-vault/           加密保险库：SQLite + Argon2id/XChaCha20-Poly1305 + 钥匙串（14 测试）
 crates/lilac-term/            终端内核：alacritty_terminal、Kitty 键盘、鼠标、选择、搜索、OSC 52（19 测试）
 crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、IME、搜索条（23 测试）
@@ -102,18 +104,19 @@ dev/                          本地 sshd 联调脚本
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 39（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型与同步记录 9、`lilac-mem` 13、`lilac-integrity` 8，共 **187 项单元/集成测试 + 2 项文档测试通过**。
-- 构建产物：Windows `dist/lilac.exe` 31,354,368 字节（29.90 MiB，便携 zip 13,147,647 字节 / 12.54 MiB，SHA-256 `48a0db538131c051cdafc4d53e267d3a07356d2315eee39d0b02ec0bcc03fb21`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型与同步记录 10、`lilac-mem` 13、`lilac-integrity` 8，共 **190 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 31,552,512 字节（30.09 MiB，便携 zip 13,219,305 字节 / 12.61 MiB，SHA-256 `7e5e404fcaa14d9dd42750f25183b701583812fe0f9bdca7652de51fa7a8f3c5`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
 - SFTP 新功能实测（真实 OpenSSH + Xvfb）：全选 / Ctrl 多选并批量上传；开启同步浏览后本地进入 `testdir` 远端自动跟随 `/home/lilac/testdir`；上传覆盖前备份远端旧内容、下载覆盖前备份本地旧内容（备份文件内容与索引核对一致）；点击标题栏「同步记录」打开独立窗口，恢复本地旧文件与远端旧文件均成功写回，记录状态变为「已恢复」。
+- SFTP 右键菜单 / 拖拽实测（真实 OpenSSH + Xvfb）：本地 `abc.txt` 右键计算 MD5 为 `900150983cd24fb0d6963f7d28e17f72`、远端 `upload-me.txt` 计算 SHA-1 为 `4574bba3f1df9ba3862a02ff0b2c47a6b0f986fb`（结果窗口正常）；拖动本地 `drag_upload.txt` 到远端面板显示「上传」预览并成功出现在远端（17 B）；拖动远端 `download-me.txt` 到本地面板成功写入本地且内容正确（21 B）；拖到远端 `testdir` 目录行时上传至 `/home/lilac/testdir/drag_upload.txt`；同步记录计数与传输队列状态正常。
 - 用户态内存安全实测：`DynamicSecret` 分片/密钥份额空闲不可访问、访问阈值轮转、分片篡改 AEAD 失败、并发与 panic fail-closed、`GuardedPage` 保护切换测试通过；运行时 `mprotect` 篡改自身 `.text` 一个字节即被 `image-text` 哈希检出，恢复后通过；合成 PE 重定位测试验证 DIR64/负偏移/异常重定位表处理；`strace -f` 跟踪下 `verify_now` 报告 `TracerPid`，`Store::open` 返回错误并阻止打开保险库；Xvfb 下首次主密码设置、解锁、等待超过 10 秒周期复检、锁定再解锁均正常。
 
 ## 已知限制 / 后续路线
 
 - **端口转发**：规则可增删改并存入保险库，但 `-L/-R/-D` 实际转发引擎尚未实现（界面已提示）。
-- **SFTP 冲突交互**：引擎支持 Ask/Overwrite/Skip/Rename/Resume；界面暂未提供逐文件冲突选择弹窗——开启「传输备份」时先备份再覆盖（Overwrite），关闭时目标已存在则跳过（Skip）；暂无系统级拖放。
+- **SFTP 冲突交互**：引擎支持 Ask/Overwrite/Skip/Rename/Resume；界面暂未提供逐文件冲突选择弹窗——开启「传输备份」时先备份再覆盖（Overwrite），关闭时目标已存在则跳过（Skip）；已支持面板间拖拽与从系统文件管理器拖入上传，暂不支持把远端文件直接拖出到系统文件管理器（需先下载）。
 - **远端恢复会话**：上传方向（远端旧文件）的备份恢复需要主窗口仍有已连接同一主机的 SFTP 标签页；若已关闭该标签，请重新打开该主机的 SFTP 后再在同步记录窗口中点击恢复（本地下载备份的恢复不受限制）。
 - **状态栏延迟**：尚未测 RTT，显示“延迟 —”。
 - **安全边界（当前仅用户态）**：动态秘密页与完整性校验不能防管理员/SYSTEM、内核调试器、内核驱动、EPT/hypervisor 或物理接触；启动前直接替换磁盘可执行文件尚未由签名清单/内核校验覆盖；内核守卫驱动（句柄剥离/通知回调/内核扫描）、CR3 漂移/EPT 隐藏页、Windows Hello/TPM 硬件托管、剪贴板自动清除/截屏排除尚未实现（见 [`docs/security.md`](docs/security.md)）。

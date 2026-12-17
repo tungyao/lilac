@@ -9,8 +9,8 @@ use crate::ssh_backend::{ChannelPrompts, PreparedConnection, UiEvent, describe_s
 use crate::sync_records::{self, SyncDirection, SyncRecord, SyncRecordFile, SyncSessionMeta};
 use crate::toast::ToastKind;
 use lilac_sftp::{
-    ConflictPolicy, EntryKind, SftpClient, SftpConfig, SftpEntry, TransferId, TransferManager,
-    TransferRequest, TransferView,
+    ChecksumAlgorithm, ConflictPolicy, EntryKind, SftpClient, SftpConfig, SftpEntry, TransferId,
+    TransferManager, TransferRequest, TransferView,
 };
 use lilac_ssh::{Connection, Prompts};
 use std::path::{Path, PathBuf};
@@ -53,12 +53,28 @@ pub enum SftpWorkerCommand {
         local_path: PathBuf,
         remote_path: String,
     },
+    /// 流式计算一个或多个远端文件的校验值（不下载到本地）。
+    Checksum {
+        request_id: u64,
+        files: Vec<(String, String)>,
+        algorithm: ChecksumAlgorithm,
+    },
     CancelBatch {
         id: TransferId,
     },
     CancelAll,
     ClearFinished,
     Retry,
+}
+
+/// 单个文件校验值计算结果。
+#[derive(Clone, Debug)]
+pub struct ChecksumFileResult {
+    pub name: String,
+    pub path: String,
+    pub size: Option<u64>,
+    pub digest: Option<String>,
+    pub error: Option<String>,
 }
 
 /// 远端目录项（已转换为 UI 友好格式）。
@@ -101,6 +117,12 @@ pub enum SftpWorkerEvent {
         record_id: String,
         file_index: usize,
         result: Result<(), String>,
+    },
+    /// 远端文件校验值计算完成。
+    ChecksumFinished {
+        request_id: u64,
+        algorithm: ChecksumAlgorithm,
+        results: Vec<ChecksumFileResult>,
     },
 }
 
@@ -686,6 +708,27 @@ pub async fn run_sftp_worker(
                                 result: Err("SFTP 未连接，无法恢复远端文件。".into()),
                             });
                         }
+                        SftpWorkerCommand::Checksum {
+                            request_id,
+                            files,
+                            algorithm,
+                        } => {
+                            let results = files
+                                .into_iter()
+                                .map(|(name, path)| ChecksumFileResult {
+                                    name,
+                                    path,
+                                    size: None,
+                                    digest: None,
+                                    error: Some("SFTP 未连接，无法计算校验值。".into()),
+                                })
+                                .collect();
+                            let _ = event_tx.send(SftpWorkerEvent::ChecksumFinished {
+                                request_id,
+                                algorithm,
+                                results,
+                            });
+                        }
                         _ => {
                             let _ = event_tx.send(SftpWorkerEvent::OperationDone {
                                 refresh_path: Some(String::new()),
@@ -969,6 +1012,58 @@ pub async fn run_sftp_worker(
                         if ok {
                             let _ = event_tx.send(SftpWorkerEvent::SyncRecordsChanged);
                         }
+                    }
+                    SftpWorkerCommand::Checksum {
+                        request_id,
+                        files,
+                        algorithm,
+                    } => {
+                        let client_task = client_arc.clone();
+                        let event_tx_task = event_tx.clone();
+                        tokio::spawn(async move {
+                            let mut results = Vec::with_capacity(files.len());
+                            for (name, path) in files {
+                                match client_task.metadata(&path).await {
+                                    Ok(meta) if meta.kind == EntryKind::File => {
+                                        match client_task.checksum_file(&path, algorithm).await {
+                                            Ok(digest) => results.push(ChecksumFileResult {
+                                                name,
+                                                path,
+                                                size: Some(meta.size),
+                                                digest: Some(digest),
+                                                error: None,
+                                            }),
+                                            Err(err) => results.push(ChecksumFileResult {
+                                                name,
+                                                path,
+                                                size: Some(meta.size),
+                                                digest: None,
+                                                error: Some(format!("计算校验值失败：{err}")),
+                                            }),
+                                        }
+                                    }
+                                    Ok(_) => results.push(ChecksumFileResult {
+                                        name,
+                                        path,
+                                        size: None,
+                                        digest: None,
+                                        error: Some("不是普通文件，无法计算校验值。".into()),
+                                    }),
+                                    Err(err) => results.push(ChecksumFileResult {
+                                        name,
+                                        path,
+                                        size: None,
+                                        digest: None,
+                                        error: Some(format!("无法读取远端文件信息：{err}")),
+                                    }),
+                                }
+                            }
+                            let _ = event_tx_task.send(SftpWorkerEvent::ChecksumFinished {
+                                request_id,
+                                algorithm,
+                                results,
+                            });
+                        });
                     }
                     SftpWorkerCommand::CancelBatch { id } => {
                         if let Some(mgr) = manager.as_ref() {

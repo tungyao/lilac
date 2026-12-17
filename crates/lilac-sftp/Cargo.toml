@@ -12,7 +12,9 @@ russh-sftp = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
+sha2 = "0.11"
+sha1 = { workspace = true }
+md-5 = "0.11"
 uuid = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

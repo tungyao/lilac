@@ -28,6 +28,7 @@
 //! # }
 //! ```
 
+mod checksum;
 mod client;
 mod error;
 mod journal;
@@ -35,6 +36,7 @@ mod pipeline;
 mod speed;
 mod transfer;
 
+pub use checksum::{ChecksumAlgorithm, ChecksumHasher};
 pub use client::{
     EntryKind, FileMeta, ServerCapabilities, ServerLimits, SftpClient, SftpConfig, SftpEntry,
 };

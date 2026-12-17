@@ -6,6 +6,7 @@
 //! bound chunk sizes / in-flight requests, and pipeline offset-based reads and
 //! writes explicitly with `SftpHandle` byte handles.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,6 +20,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::checksum::{ChecksumAlgorithm, ChecksumHasher};
 use crate::error::SftpError;
 use crate::pipeline::{PumpError, pump_download, pump_upload};
 
@@ -614,6 +616,133 @@ impl SftpClient {
             Err(e) => {
                 let _ = close_res;
                 Err(e)
+            }
+        }
+    }
+
+    /// Compute a streaming checksum of a remote regular file without
+    /// downloading it to local disk. Reads are pipelined using the negotiated
+    /// chunk size and in-flight limit, and chunks are hashed in file order.
+    pub async fn checksum_file(
+        &self,
+        path: &str,
+        algorithm: ChecksumAlgorithm,
+    ) -> Result<String, SftpError> {
+        let meta = self.metadata(path).await?;
+        if meta.kind != EntryKind::File {
+            return Err(SftpError::Transfer(format!("{path}: not a regular file")));
+        }
+        let total = meta.size;
+        let mut hasher = ChecksumHasher::new(algorithm);
+        if total == 0 {
+            return Ok(hasher.finalize_hex());
+        }
+        let handle = self
+            .session
+            .open(path.to_string(), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|e| SftpError::from_sftp(e, Some(path)))?
+            .handle;
+        let result: Result<(), SftpError> = async {
+            let chunk_size = self.effective_download_chunk.max(1) as u64;
+            let max_in_flight = self.effective_max_in_flight.max(1);
+            let session = &self.session;
+            let mut next_request = 0u64;
+            let mut extra_requests: VecDeque<(u64, u32)> = VecDeque::new();
+            let mut inflight = FuturesUnordered::new();
+            let mut buffered: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let mut consumed = 0u64;
+
+            loop {
+                while inflight.len() < max_in_flight {
+                    let (off, len) = if let Some(req) = extra_requests.pop_front() {
+                        req
+                    } else if next_request < total {
+                        let remaining = total - next_request;
+                        let len = chunk_size.min(remaining).min(u32::MAX as u64) as u32;
+                        if len == 0 {
+                            break;
+                        }
+                        let off = next_request;
+                        next_request += len as u64;
+                        (off, len)
+                    } else {
+                        break;
+                    };
+                    let h = handle.clone();
+                    inflight.push(async move {
+                        let result = session.read(h, off, len).await;
+                        (off, len, result)
+                    });
+                }
+
+                if inflight.is_empty() {
+                    if consumed >= total {
+                        break;
+                    }
+                    return Err(SftpError::Transfer(format!(
+                        "{path}: checksum read stalled at offset {consumed} of {total}"
+                    )));
+                }
+
+                let (req_off, req_len, read_result) =
+                    inflight.next().await.expect("inflight is non-empty");
+                match read_result {
+                    Ok(data) => {
+                        let bytes = data.data;
+                        if bytes.is_empty() {
+                            return Err(SftpError::Transfer(format!(
+                                "{path}: remote file truncated at offset {req_off}"
+                            )));
+                        }
+                        let got = bytes.len().min(req_len as usize);
+                        if got < req_len as usize {
+                            extra_requests
+                                .push_back((req_off + got as u64, (req_len as usize - got) as u32));
+                        }
+                        if got > 0 {
+                            buffered.insert(req_off, bytes[..got].to_vec());
+                        }
+                        while let Some(chunk) = buffered.remove(&consumed) {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            hasher.update(&chunk);
+                            consumed += chunk.len() as u64;
+                        }
+                    }
+                    Err(SftpLibError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        return Err(SftpError::Transfer(format!(
+                            "{path}: remote file truncated at offset {req_off}"
+                        )));
+                    }
+                    Err(e) => return Err(SftpError::from_sftp(e, Some(path))),
+                }
+            }
+
+            if consumed != total {
+                return Err(SftpError::Transfer(format!(
+                    "{path}: checksum ended at {consumed} of {total} bytes"
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        let close_result = self
+            .session
+            .close(handle)
+            .await
+            .map(|_| ())
+            .map_err(|e| SftpError::from_sftp(e, Some(path)));
+        match result {
+            Ok(()) => {
+                close_result?;
+                Ok(hasher.finalize_hex())
+            }
+            Err(err) => {
+                let _ = close_result;
+                Err(err)
             }
         }
     }

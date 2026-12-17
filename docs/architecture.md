@@ -127,7 +127,10 @@ impl SftpClient {
     pub async fn set_permissions(&self, path: &str, mode: u32) -> Result<()>;
     pub async fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>>;
     pub async fn write_file(&self, path: &str, data: &[u8], mode: Option<u32>) -> Result<()>;
+    pub async fn checksum_file(&self, path: &str, algorithm: ChecksumAlgorithm) -> Result<String>;
 }
+pub enum ChecksumAlgorithm { Md5, Sha1, Sha256 }
+pub struct ChecksumHasher { /* streaming lowercase hex MD5 / SHA-1 / SHA-256 */ }
 pub struct SftpEntry { pub name: String, pub path: String, pub kind: EntryKind /*File, Dir, Symlink, Other*/,
                        pub size: u64, pub modified: Option<SystemTime>, pub mode: Option<u32>, pub is_symlink: bool }
 ```
