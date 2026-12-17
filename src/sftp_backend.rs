@@ -8,6 +8,7 @@
 use crate::ssh_backend::{ChannelPrompts, PreparedConnection, UiEvent, describe_ssh_error};
 use crate::sync_records::{self, SyncDirection, SyncRecord, SyncRecordFile, SyncSessionMeta};
 use crate::toast::ToastKind;
+use base64::Engine as _;
 use lilac_sftp::{
     ChecksumAlgorithm, ConflictPolicy, EntryKind, SftpClient, SftpConfig, SftpEntry, TransferId,
     TransferManager, TransferRequest, TransferView,
@@ -53,10 +54,11 @@ pub enum SftpWorkerCommand {
         local_path: PathBuf,
         remote_path: String,
     },
-    /// 流式计算一个或多个远端文件的校验值（不下载到本地）。
+    /// 计算一个或多个远端文件/目录的校验值。优先在远端服务器直接计算，
+    /// 仅在远端缺少可用工具时回退 SFTP 流式读取。
     Checksum {
         request_id: u64,
-        files: Vec<(String, String)>,
+        targets: Vec<ChecksumTarget>,
         algorithm: ChecksumAlgorithm,
     },
     CancelBatch {
@@ -67,6 +69,23 @@ pub enum SftpWorkerCommand {
     Retry,
 }
 
+/// 一个待计算校验值的目标（文件或目录）。
+#[derive(Clone, Debug)]
+pub struct ChecksumTarget {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// 校验值计算方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChecksumMethod {
+    /// 在远端服务器上直接计算，仅回传摘要。
+    Remote,
+    /// 远端缺少可用工具，回退为 SFTP 流式读取（会消耗带宽）。
+    SftpStream,
+}
+
 /// 单个文件校验值计算结果。
 #[derive(Clone, Debug)]
 pub struct ChecksumFileResult {
@@ -75,6 +94,10 @@ pub struct ChecksumFileResult {
     pub size: Option<u64>,
     pub digest: Option<String>,
     pub error: Option<String>,
+    /// 文件所属的选中目录名（用于计算/展示目录汇总校验值）。
+    pub folder: Option<String>,
+    /// 是否为选中目录的汇总校验值。
+    pub folder_summary: bool,
 }
 
 /// 远端目录项（已转换为 UI 友好格式）。
@@ -122,6 +145,7 @@ pub enum SftpWorkerEvent {
     ChecksumFinished {
         request_id: u64,
         algorithm: ChecksumAlgorithm,
+        method: ChecksumMethod,
         results: Vec<ChecksumFileResult>,
     },
 }
@@ -631,6 +655,547 @@ async fn prepare_download_backup(
     }))
 }
 
+// ------------------------------------------------------------------ 校验值：远端命令优先
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PosixHashTool {
+    Gnu(&'static str),
+    Shasum(&'static str),
+    BsdMd5,
+}
+
+impl PosixHashTool {
+    fn single_file_command(self, quoted_path: &str) -> String {
+        match self {
+            PosixHashTool::Gnu(tool) => format!("{tool} -- {quoted_path}"),
+            PosixHashTool::Shasum(flag) => format!("shasum -a {flag} -- {quoted_path}"),
+            PosixHashTool::BsdMd5 => format!("md5 -r {quoted_path}"),
+        }
+    }
+
+    fn dir_command(self, quoted_dir: &str) -> String {
+        match self {
+            PosixHashTool::Gnu(tool) => {
+                format!("find {quoted_dir} -type f -exec {tool} -- {{}} +")
+            }
+            PosixHashTool::Shasum(flag) => {
+                format!("find {quoted_dir} -type f -exec shasum -a {flag} -- {{}} +")
+            }
+            PosixHashTool::BsdMd5 => {
+                format!("find {quoted_dir} -type f -exec md5 -r {{}} +")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct TargetHashOutput {
+    hashes: Vec<(String, String)>,
+    error: Option<String>,
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn powershell_encoded_command(script: &str) -> String {
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+fn windows_sftp_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if path.starts_with('/')
+        && bytes.len() >= 4
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        path[1..].replace('/', "\\")
+    } else {
+        path.replace('/', "\\")
+    }
+}
+
+fn algorithm_hex_len(algorithm: ChecksumAlgorithm) -> usize {
+    match algorithm {
+        ChecksumAlgorithm::Md5 => 32,
+        ChecksumAlgorithm::Sha1 => 40,
+        ChecksumAlgorithm::Sha256 => 64,
+    }
+}
+
+fn parse_hash_line(line: &str, algorithm: ChecksumAlgorithm) -> Option<(String, String)> {
+    let line = line.trim_end_matches('\r');
+    // GNU coreutils prefixes lines for filenames containing backslash/newline
+    // with a backslash. Strip the marker; normal paths are unaffected.
+    let line = line.strip_prefix('\\').unwrap_or(line);
+    let hex_len = algorithm_hex_len(algorithm);
+    if line.len() < hex_len + 2 {
+        return None;
+    }
+    let (digest, rest) = line.split_at(hex_len);
+    if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if !rest.chars().next()?.is_whitespace() {
+        return None;
+    }
+    let path = rest
+        .strip_prefix("  ")
+        .or_else(|| rest.strip_prefix('\t'))
+        .or_else(|| rest.strip_prefix(' '))
+        .unwrap_or(rest)
+        .to_string();
+    if path.is_empty() {
+        return None;
+    }
+    Some((digest.to_ascii_lowercase(), path))
+}
+
+fn parse_target_hash_output(
+    stdout: &[u8],
+    targets: &[ChecksumTarget],
+    algorithm: ChecksumAlgorithm,
+) -> (Vec<TargetHashOutput>, bool) {
+    let mut outputs = vec![TargetHashOutput::default(); targets.len()];
+    let mut current: Option<usize> = None;
+    let mut saw_marker = false;
+    let text = String::from_utf8_lossy(stdout);
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("__LILAC_BEGIN__:") {
+            saw_marker = true;
+            current = rest.trim().parse::<usize>().ok();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("__LILAC_END__:") {
+            saw_marker = true;
+            let _ = rest;
+            current = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("__LILAC_ERROR__:") {
+            saw_marker = true;
+            if let Some((idx, msg)) = rest.split_once(':')
+                && let Ok(idx) = idx.parse::<usize>()
+                && let Some(output) = outputs.get_mut(idx)
+            {
+                output.error = Some(msg.trim().to_string());
+            }
+            continue;
+        }
+        if let Some(idx) = current
+            && let Some(output) = outputs.get_mut(idx)
+            && let Some((digest, path)) = parse_hash_line(line, algorithm)
+        {
+            output.hashes.push((digest, path));
+        }
+    }
+    (outputs, saw_marker)
+}
+
+fn parse_posix_tools(stdout: &str, algorithm: ChecksumAlgorithm) -> Option<PosixHashTool> {
+    let has = |name: &str| stdout.lines().any(|line| line.trim() == name);
+    match algorithm {
+        ChecksumAlgorithm::Md5 => {
+            if has("md5sum") {
+                Some(PosixHashTool::Gnu("md5sum"))
+            } else if has("md5") {
+                Some(PosixHashTool::BsdMd5)
+            } else {
+                None
+            }
+        }
+        ChecksumAlgorithm::Sha1 => {
+            if has("sha1sum") {
+                Some(PosixHashTool::Gnu("sha1sum"))
+            } else if has("shasum") {
+                Some(PosixHashTool::Shasum("1"))
+            } else {
+                None
+            }
+        }
+        ChecksumAlgorithm::Sha256 => {
+            if has("sha256sum") {
+                Some(PosixHashTool::Gnu("sha256sum"))
+            } else if has("shasum") {
+                Some(PosixHashTool::Shasum("256"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn posix_probe_command() -> &'static str {
+    "for c in md5sum sha1sum sha256sum shasum md5; do command -v \"$c\" >/dev/null 2>&1 && printf '%s\\n' \"$c\"; done"
+}
+
+fn build_posix_checksum_command(targets: &[ChecksumTarget], tool: PosixHashTool) -> String {
+    let mut script = String::from("set +e\n");
+    for (index, target) in targets.iter().enumerate() {
+        let quoted = shell_quote(&target.path);
+        script.push_str(&format!("printf '__LILAC_BEGIN__:{index}\\n'\n"));
+        if target.is_dir {
+            script.push_str(&format!(
+                "if [ -d {quoted} ]; then {} || printf '__LILAC_ERROR__:{index}:哈希命令执行失败或目录不可读\\n'; else printf '__LILAC_ERROR__:{index}:目录不存在或不是目录\\n'; fi\n",
+                tool.dir_command(&quoted)
+            ));
+        } else {
+            script.push_str(&format!(
+                "if [ -f {quoted} ]; then {} || printf '__LILAC_ERROR__:{index}:哈希命令执行失败或文件不可读\\n'; else printf '__LILAC_ERROR__:{index}:文件不存在或不是普通文件\\n'; fi\n",
+                tool.single_file_command(&quoted)
+            ));
+        }
+        script.push_str(&format!("printf '__LILAC_END__:{index}\\n'\n"));
+    }
+    script
+}
+
+fn build_powershell_checksum_script(
+    targets: &[ChecksumTarget],
+    algorithm: ChecksumAlgorithm,
+) -> String {
+    let algorithm_name = match algorithm {
+        ChecksumAlgorithm::Md5 => "MD5",
+        ChecksumAlgorithm::Sha1 => "SHA1",
+        ChecksumAlgorithm::Sha256 => "SHA256",
+    };
+    let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
+    for (index, target) in targets.iter().enumerate() {
+        let path = windows_sftp_path(&target.path);
+        let quoted = ps_quote(&path);
+        script.push_str(&format!("Write-Output '__LILAC_BEGIN__:{index}'\n"));
+        if target.is_dir {
+            script.push_str("try { Get-ChildItem -LiteralPath ");
+            script.push_str(&quoted);
+            script.push_str(
+                " -File -Recurse -Force -ErrorAction Stop | ForEach-Object { $h = Get-FileHash -LiteralPath $_.FullName -Algorithm ",
+            );
+            script.push_str(algorithm_name);
+            script.push_str(
+                " -ErrorAction Stop; Write-Output ($h.Hash.ToLower() + '  ' + $_.FullName) } } catch { Write-Output ('__LILAC_ERROR__:",
+            );
+            script.push_str(&index.to_string());
+            script.push_str(":' + ($_.Exception.Message -replace '\\r|\\n',' ')) }\n");
+        } else {
+            script.push_str("try { $h = Get-FileHash -LiteralPath ");
+            script.push_str(&quoted);
+            script.push_str(" -Algorithm ");
+            script.push_str(algorithm_name);
+            script.push_str(" -ErrorAction Stop; Write-Output ($h.Hash.ToLower() + '  ' + ");
+            script.push_str(&quoted);
+            script.push_str(") } catch { Write-Output ('__LILAC_ERROR__:");
+            script.push_str(&index.to_string());
+            script.push_str(":' + ($_.Exception.Message -replace '\\r|\\n',' ')) }\n");
+        }
+        script.push_str(&format!("Write-Output '__LILAC_END__:{index}'\n"));
+    }
+    script
+}
+
+fn powershell_command(script: &str) -> String {
+    format!(
+        "powershell -NoProfile -NonInteractive -EncodedCommand {}",
+        powershell_encoded_command(script)
+    )
+}
+
+fn build_checksum_results(
+    targets: &[ChecksumTarget],
+    outputs: &[TargetHashOutput],
+    windows_paths: bool,
+) -> Vec<ChecksumFileResult> {
+    let mut results = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        let output = outputs.get(index).cloned().unwrap_or_default();
+        if let Some(err) = &output.error {
+            results.push(ChecksumFileResult {
+                name: target.name.clone(),
+                path: target.path.clone(),
+                size: None,
+                digest: None,
+                error: Some(err.clone()),
+                folder: if target.is_dir {
+                    Some(target.name.clone())
+                } else {
+                    None
+                },
+                folder_summary: false,
+            });
+        }
+        if target.is_dir {
+            if output.hashes.is_empty() {
+                if output.error.is_none() {
+                    results.push(ChecksumFileResult {
+                        name: target.name.clone(),
+                        path: target.path.clone(),
+                        size: None,
+                        digest: None,
+                        error: Some("目录为空或没有普通文件。".into()),
+                        folder: Some(target.name.clone()),
+                        folder_summary: false,
+                    });
+                }
+                continue;
+            }
+            let root = if windows_paths {
+                windows_sftp_path(&target.path).replace('\\', "/")
+            } else {
+                target.path.clone()
+            };
+            let root = root.trim_end_matches('/').to_string();
+            let prefix = format!("{root}/");
+            for (digest, path) in &output.hashes {
+                let normalized = if windows_paths {
+                    path.replace('\\', "/")
+                } else {
+                    path.clone()
+                };
+                let rel = if target.path == "/" {
+                    normalized.trim_start_matches('/').to_string()
+                } else {
+                    normalized
+                        .strip_prefix(&prefix)
+                        .unwrap_or(&normalized)
+                        .trim_start_matches('/')
+                        .to_string()
+                };
+                let rel = if rel.is_empty() {
+                    normalized.clone()
+                } else {
+                    rel
+                };
+                let display = format!("{}/{}", target.name.trim_end_matches('/'), rel);
+                results.push(ChecksumFileResult {
+                    name: display,
+                    path: path.clone(),
+                    size: None,
+                    digest: Some(digest.clone()),
+                    error: None,
+                    folder: Some(target.name.clone()),
+                    folder_summary: false,
+                });
+            }
+        } else if output.hashes.is_empty() {
+            if output.error.is_none() {
+                results.push(ChecksumFileResult {
+                    name: target.name.clone(),
+                    path: target.path.clone(),
+                    size: None,
+                    digest: None,
+                    error: Some("远端未返回摘要。".into()),
+                    folder: None,
+                    folder_summary: false,
+                });
+            }
+        } else {
+            let digest = output.hashes[0].0.clone();
+            results.push(ChecksumFileResult {
+                name: target.name.clone(),
+                path: target.path.clone(),
+                size: None,
+                digest: Some(digest),
+                error: None,
+                folder: None,
+                folder_summary: false,
+            });
+        }
+    }
+    results
+}
+
+async fn probe_posix_hash_tool(
+    conn: &Connection,
+    algorithm: ChecksumAlgorithm,
+) -> Option<PosixHashTool> {
+    let output = conn.execute(posix_probe_command()).await.ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_posix_tools(&text, algorithm)
+}
+
+async fn probe_powershell_hash(conn: &Connection) -> bool {
+    let script =
+        "if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) { Write-Output 'LILAC_OK' }";
+    match conn.execute(&powershell_command(script)).await {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).contains("LILAC_OK"),
+        Err(_) => false,
+    }
+}
+
+async fn try_remote_checksum(
+    conn: &Connection,
+    targets: &[ChecksumTarget],
+    algorithm: ChecksumAlgorithm,
+) -> Option<Vec<ChecksumFileResult>> {
+    if let Some(tool) = probe_posix_hash_tool(conn, algorithm).await {
+        let command = build_posix_checksum_command(targets, tool);
+        let output = conn.execute(&command).await.ok()?;
+        let (parsed, saw_marker) = parse_target_hash_output(&output.stdout, targets, algorithm);
+        if !saw_marker {
+            return None;
+        }
+        return Some(build_checksum_results(targets, &parsed, false));
+    }
+    if probe_powershell_hash(conn).await {
+        let script = build_powershell_checksum_script(targets, algorithm);
+        let output = conn.execute(&powershell_command(&script)).await.ok()?;
+        let (parsed, saw_marker) = parse_target_hash_output(&output.stdout, targets, algorithm);
+        if !saw_marker {
+            return None;
+        }
+        return Some(build_checksum_results(targets, &parsed, true));
+    }
+    None
+}
+
+async fn sftp_stream_checksum(
+    client: &Arc<SftpClient>,
+    targets: Vec<ChecksumTarget>,
+    algorithm: ChecksumAlgorithm,
+) -> Vec<ChecksumFileResult> {
+    let mut results = Vec::new();
+    for target in targets {
+        if target.is_dir {
+            let folder_name = target.name.clone();
+            let normal_root = if target.path == "/" {
+                "/".to_string()
+            } else {
+                target.path.trim_end_matches('/').to_string()
+            };
+            let mut stack = vec![(normal_root.clone(), String::new())];
+            let mut found_file = false;
+            let mut had_error = false;
+            while let Some((dir, rel_prefix)) = stack.pop() {
+                match client.list_dir(&dir).await {
+                    Ok(mut entries) => {
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                        let mut subdirs = Vec::new();
+                        for entry in entries {
+                            if entry.name == "." || entry.name == ".." {
+                                continue;
+                            }
+                            if entry.is_symlink || entry.kind == EntryKind::Symlink {
+                                continue;
+                            }
+                            let child = join_remote_dir(&dir, &entry.name);
+                            let rel = if rel_prefix.is_empty() {
+                                entry.name.clone()
+                            } else {
+                                format!("{rel_prefix}/{}", entry.name)
+                            };
+                            match entry.kind {
+                                EntryKind::Dir => subdirs.push((child, rel)),
+                                EntryKind::File => {
+                                    found_file = true;
+                                    let display =
+                                        format!("{}/{}", folder_name.trim_end_matches('/'), rel);
+                                    match client.checksum_file(&child, algorithm).await {
+                                        Ok(digest) => results.push(ChecksumFileResult {
+                                            name: display,
+                                            path: child,
+                                            size: Some(entry.size),
+                                            digest: Some(digest),
+                                            error: None,
+                                            folder: Some(folder_name.clone()),
+                                            folder_summary: false,
+                                        }),
+                                        Err(err) => results.push(ChecksumFileResult {
+                                            name: display,
+                                            path: child,
+                                            size: Some(entry.size),
+                                            digest: None,
+                                            error: Some(format!("计算校验值失败：{err}")),
+                                            folder: Some(folder_name.clone()),
+                                            folder_summary: false,
+                                        }),
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        subdirs.reverse();
+                        stack.extend(subdirs);
+                    }
+                    Err(err) => {
+                        had_error = true;
+                        let name = if rel_prefix.is_empty() {
+                            folder_name.clone()
+                        } else {
+                            format!("{}/{}", folder_name.trim_end_matches('/'), rel_prefix)
+                        };
+                        results.push(ChecksumFileResult {
+                            name,
+                            path: dir,
+                            size: None,
+                            digest: None,
+                            error: Some(format!("无法读取远端目录：{err}")),
+                            folder: Some(folder_name.clone()),
+                            folder_summary: false,
+                        });
+                    }
+                }
+            }
+            if !found_file && !had_error {
+                results.push(ChecksumFileResult {
+                    name: folder_name.clone(),
+                    path: target.path,
+                    size: None,
+                    digest: None,
+                    error: Some("目录为空或没有普通文件。".into()),
+                    folder: Some(folder_name),
+                    folder_summary: false,
+                });
+            }
+        } else {
+            match client.checksum_file(&target.path, algorithm).await {
+                Ok(digest) => results.push(ChecksumFileResult {
+                    name: target.name,
+                    path: target.path,
+                    size: None,
+                    digest: Some(digest),
+                    error: None,
+                    folder: None,
+                    folder_summary: false,
+                }),
+                Err(err) => results.push(ChecksumFileResult {
+                    name: target.name,
+                    path: target.path,
+                    size: None,
+                    digest: None,
+                    error: Some(format!("计算校验值失败：{err}")),
+                    folder: None,
+                    folder_summary: false,
+                }),
+            }
+        }
+    }
+    results
+}
+
+async fn checksum_remote_or_fallback(
+    conn: Option<&Connection>,
+    client: &Arc<SftpClient>,
+    targets: Vec<ChecksumTarget>,
+    algorithm: ChecksumAlgorithm,
+) -> (ChecksumMethod, Vec<ChecksumFileResult>) {
+    if let Some(conn) = conn
+        && let Some(results) = try_remote_checksum(conn, &targets, algorithm).await
+    {
+        return (ChecksumMethod::Remote, results);
+    }
+    let results = sftp_stream_checksum(client, targets, algorithm).await;
+    (ChecksumMethod::SftpStream, results)
+}
+
 /// 运行 SFTP 后台工作器（在全局 Tokio 运行时中 spawn）。
 pub async fn run_sftp_worker(
     prepared: PreparedConnection,
@@ -649,7 +1214,7 @@ pub async fn run_sftp_worker(
     config.parallel_files = parallel_files.clamp(1, 10);
     config.journal_dir = journal_dir;
 
-    let mut conn: Option<Connection> = None;
+    let mut conn: Option<Arc<Connection>> = None;
     let mut client: Option<Arc<SftpClient>> = None;
     let mut manager: Option<TransferManager> = None;
     let mut forwarder_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -657,7 +1222,7 @@ pub async fn run_sftp_worker(
     // 首次连接
     match establish(&prepared, prompts.clone(), config.clone()).await {
         Ok((connection, client_arc, home)) => {
-            conn = Some(connection);
+            conn = Some(Arc::new(connection));
             client = Some(client_arc.clone());
             let mgr = TransferManager::new(client_arc.clone());
             manager = Some(mgr.clone());
@@ -681,7 +1246,7 @@ pub async fn run_sftp_worker(
                 }
                 match establish(&prepared, prompts.clone(), config.clone()).await {
                     Ok((connection, client_arc, home)) => {
-                        conn = Some(connection);
+                        conn = Some(Arc::new(connection));
                         client = Some(client_arc.clone());
                         let mgr = TransferManager::new(client_arc.clone());
                         manager = Some(mgr.clone());
@@ -710,22 +1275,29 @@ pub async fn run_sftp_worker(
                         }
                         SftpWorkerCommand::Checksum {
                             request_id,
-                            files,
+                            targets,
                             algorithm,
                         } => {
-                            let results = files
+                            let results = targets
                                 .into_iter()
-                                .map(|(name, path)| ChecksumFileResult {
-                                    name,
-                                    path,
+                                .map(|target| ChecksumFileResult {
+                                    name: target.name.clone(),
+                                    path: target.path,
                                     size: None,
                                     digest: None,
                                     error: Some("SFTP 未连接，无法计算校验值。".into()),
+                                    folder: if target.is_dir {
+                                        Some(target.name)
+                                    } else {
+                                        None
+                                    },
+                                    folder_summary: false,
                                 })
                                 .collect();
                             let _ = event_tx.send(SftpWorkerEvent::ChecksumFinished {
                                 request_id,
                                 algorithm,
+                                method: ChecksumMethod::SftpStream,
                                 results,
                             });
                         }
@@ -1015,52 +1587,24 @@ pub async fn run_sftp_worker(
                     }
                     SftpWorkerCommand::Checksum {
                         request_id,
-                        files,
+                        targets,
                         algorithm,
                     } => {
                         let client_task = client_arc.clone();
+                        let conn_task = conn.clone();
                         let event_tx_task = event_tx.clone();
                         tokio::spawn(async move {
-                            let mut results = Vec::with_capacity(files.len());
-                            for (name, path) in files {
-                                match client_task.metadata(&path).await {
-                                    Ok(meta) if meta.kind == EntryKind::File => {
-                                        match client_task.checksum_file(&path, algorithm).await {
-                                            Ok(digest) => results.push(ChecksumFileResult {
-                                                name,
-                                                path,
-                                                size: Some(meta.size),
-                                                digest: Some(digest),
-                                                error: None,
-                                            }),
-                                            Err(err) => results.push(ChecksumFileResult {
-                                                name,
-                                                path,
-                                                size: Some(meta.size),
-                                                digest: None,
-                                                error: Some(format!("计算校验值失败：{err}")),
-                                            }),
-                                        }
-                                    }
-                                    Ok(_) => results.push(ChecksumFileResult {
-                                        name,
-                                        path,
-                                        size: None,
-                                        digest: None,
-                                        error: Some("不是普通文件，无法计算校验值。".into()),
-                                    }),
-                                    Err(err) => results.push(ChecksumFileResult {
-                                        name,
-                                        path,
-                                        size: None,
-                                        digest: None,
-                                        error: Some(format!("无法读取远端文件信息：{err}")),
-                                    }),
-                                }
-                            }
+                            let (method, results) = checksum_remote_or_fallback(
+                                conn_task.as_deref(),
+                                &client_task,
+                                targets,
+                                algorithm,
+                            )
+                            .await;
                             let _ = event_tx_task.send(SftpWorkerEvent::ChecksumFinished {
                                 request_id,
                                 algorithm,
+                                method,
                                 results,
                             });
                         });
@@ -1098,5 +1642,135 @@ pub async fn run_sftp_worker(
     drop(client);
     if let Some(connection) = conn {
         let _ = connection.disconnect().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_checksum_command_parsing_and_quoting() {
+        // Shell / PowerShell quoting helpers.
+        assert_eq!(shell_quote("/tmp/a b'c"), "'/tmp/a b'\\''c'");
+        assert_eq!(ps_quote("C:\\a'b"), "'C:\\a''b'");
+        assert_eq!(windows_sftp_path("/C:/Users/test"), "C:\\Users\\test");
+        assert!(
+            powershell_command("Write-Output 'x'")
+                .starts_with("powershell -NoProfile -NonInteractive -EncodedCommand ")
+        );
+
+        // Tool selection priority.
+        assert_eq!(
+            parse_posix_tools("sha256sum\nshasum\n", ChecksumAlgorithm::Sha256),
+            Some(PosixHashTool::Gnu("sha256sum"))
+        );
+        assert_eq!(
+            parse_posix_tools("shasum\n", ChecksumAlgorithm::Sha256),
+            Some(PosixHashTool::Shasum("256"))
+        );
+        assert_eq!(
+            parse_posix_tools("md5\n", ChecksumAlgorithm::Md5),
+            Some(PosixHashTool::BsdMd5)
+        );
+        assert_eq!(parse_posix_tools("shasum\n", ChecksumAlgorithm::Md5), None);
+
+        // GNU two-space and BSD one-space hash lines.
+        assert_eq!(
+            parse_hash_line(
+                "900150983cd24fb0d6963f7d28e17f72  /tmp/abc.txt",
+                ChecksumAlgorithm::Md5
+            ),
+            Some((
+                "900150983cd24fb0d6963f7d28e17f72".to_string(),
+                "/tmp/abc.txt".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_hash_line(
+                "900150983cd24fb0d6963f7d28e17f72 /tmp/abc.txt",
+                ChecksumAlgorithm::Md5
+            ),
+            Some((
+                "900150983cd24fb0d6963f7d28e17f72".to_string(),
+                "/tmp/abc.txt".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_hash_line("not-a-digest  /tmp/abc.txt", ChecksumAlgorithm::Md5),
+            None
+        );
+
+        // Command generation quotes paths and preserves folder/recursion.
+        let targets = vec![
+            ChecksumTarget {
+                name: "docs".into(),
+                path: "/tmp/my docs".into(),
+                is_dir: true,
+            },
+            ChecksumTarget {
+                name: "a'b.txt".into(),
+                path: "/tmp/a'b.txt".into(),
+                is_dir: false,
+            },
+        ];
+        let command = build_posix_checksum_command(&targets, PosixHashTool::Gnu("sha256sum"));
+        assert!(command.contains("find '/tmp/my docs' -type f -exec sha256sum -- {} +"));
+        assert!(command.contains("sha256sum -- '/tmp/a'\\''b.txt'"));
+        let ps = build_powershell_checksum_script(&targets, ChecksumAlgorithm::Sha256);
+        assert!(ps.contains("Get-FileHash"));
+        assert!(ps.contains("Get-ChildItem -LiteralPath '\\tmp\\my docs'"));
+        assert!(ps.contains("Algorithm SHA256"));
+        let win_ps = build_powershell_checksum_script(
+            &[ChecksumTarget {
+                name: "docs".into(),
+                path: "/C:/Users/Test User/docs".into(),
+                is_dir: true,
+            }],
+            ChecksumAlgorithm::Sha1,
+        );
+        assert!(win_ps.contains("Get-ChildItem -LiteralPath 'C:\\Users\\Test User\\docs'"));
+        assert!(win_ps.contains("Algorithm SHA1"));
+
+        // Marker parsing maps folder files with their relative display names.
+        let stdout = b"__LILAC_BEGIN__:0\n\
+900150983cd24fb0d6963f7d28e17f72  /tmp/my docs/sub/a.txt\n\
+d41d8cd98f00b204e9800998ecf8427e  /tmp/my docs/empty.txt\n\
+__LILAC_END__:0\n\
+__LILAC_BEGIN__:1\n\
+900150983cd24fb0d6963f7d28e17f72  /tmp/a.txt\n\
+__LILAC_END__:1\n";
+        let (parsed, saw) = parse_target_hash_output(stdout, &targets, ChecksumAlgorithm::Md5);
+        assert!(saw);
+        let results = build_checksum_results(&targets, &parsed, false);
+        assert!(results.iter().any(|r| {
+            r.name == "docs/sub/a.txt"
+                && r.folder.as_deref() == Some("docs")
+                && r.digest.as_deref() == Some("900150983cd24fb0d6963f7d28e17f72")
+        }));
+        assert!(results.iter().any(|r| {
+            r.name == "docs/empty.txt"
+                && r.digest.as_deref() == Some("d41d8cd98f00b204e9800998ecf8427e")
+        }));
+        assert!(results.iter().any(|r| {
+            r.name == "a'b.txt"
+                && r.folder.is_none()
+                && r.digest.as_deref() == Some("900150983cd24fb0d6963f7d28e17f72")
+        }));
+        // Error markers become explicit per-target errors.
+        let err_stdout =
+            b"__LILAC_BEGIN__:0\n__LILAC_ERROR__:0:permission denied\n__LILAC_END__:0\n";
+        let (parsed, saw) =
+            parse_target_hash_output(err_stdout, &targets[..1], ChecksumAlgorithm::Md5);
+        assert!(saw);
+        let results = build_checksum_results(&targets[..1], &parsed, false);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("permission denied")
+        );
     }
 }

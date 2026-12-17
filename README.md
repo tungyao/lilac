@@ -28,7 +28,7 @@
 **SFTP（`russh-sftp 4.0.0`）**
 - WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。
 - **多选 / 全选**：单击单选、Ctrl/Cmd+单击切换、Shift+单击连选；面板顶部「全选」按钮与 `Ctrl+A`，底部显示已选数量与文件总大小；上传 / 下载 / 批量删除均对所选全部项目生效。
-- **右键菜单**：文件行右键可选择上传 / 下载、计算 **MD5 / SHA-1 / SHA-256** 校验值（本地文件流式计算；远端文件经 SFTP 分块读取流式计算，不先落盘、不阻塞传输队列；结果窗口显示大小与摘要，可逐项或全部复制）、重命名、删除、复制路径；空白处右键可刷新、新建文件夹、全选。
+- **右键菜单**：文件行右键可选择上传 / 下载、计算 **MD5 / SHA-1 / SHA-256** 校验值、重命名、删除、复制路径；空白处右键可刷新、新建文件夹、全选。校验值优先在**远端服务器直接计算**（`sha256sum` / `sha1sum` / `md5sum`，兼容 macOS `shasum` / `md5` 与 Windows PowerShell `Get-FileHash`），只回传摘要、不传输文件内容；支持**文件夹递归计算**，结果窗口显示每个文件摘要与「目录汇总校验值」，可逐项或全部复制；本地文件后台流式计算；仅当远端缺少可用工具时才回退 SFTP 流式读取并在结果窗口明确标注。
 - **拖拽传输**：本地文件/文件夹行拖到远端面板或远端目录行即上传，远端文件/文件夹行拖到本地面板或本地目录行即下载（支持多选与目录递归，高亮目标面板并显示拖拽预览）；从系统文件管理器拖入 SFTP 标签页即上传到当前远端目录。
 - **同步浏览**：顶部开关；在任一侧进入子目录、返回上级、点击面包屑或输入路径时，另一侧自动跟随相同的相对路径（本地不存在的目标会保持原地）。
 - **传输备份**：顶部开关（默认开启）；上传 / 下载前自动把**将被覆盖的目标端文件**备份到本地 `<data_dir>/sync-records/records/<id>/`（上传备份远端旧文件、下载备份本地旧文件），并写入同步记录索引；开启备份时覆盖写入，关闭时保持“目标存在则跳过”策略。
@@ -104,13 +104,13 @@ dev/                          本地 sshd 联调脚本
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型与同步记录 10、`lilac-mem` 13、`lilac-integrity` 8，共 **190 项单元/集成测试 + 2 项文档测试通过**。
-- 构建产物：Windows `dist/lilac.exe` 31,552,512 字节（30.09 MiB，便携 zip 13,219,305 字节 / 12.61 MiB，SHA-256 `7e5e404fcaa14d9dd42750f25183b701583812fe0f9bdca7652de51fa7a8f3c5`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型、同步记录与 SFTP 校验命令解析 12、`lilac-mem` 13、`lilac-integrity` 8，共 **192 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 31,653,376 字节（30.19 MiB，便携 zip 13,261,032 字节 / 12.65 MiB，SHA-256 `7d52ce17cccfc11403750f960c8d1e60f84075cacf4c7dafea6da80cf6fbed54`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
 - SFTP 新功能实测（真实 OpenSSH + Xvfb）：全选 / Ctrl 多选并批量上传；开启同步浏览后本地进入 `testdir` 远端自动跟随 `/home/lilac/testdir`；上传覆盖前备份远端旧内容、下载覆盖前备份本地旧内容（备份文件内容与索引核对一致）；点击标题栏「同步记录」打开独立窗口，恢复本地旧文件与远端旧文件均成功写回，记录状态变为「已恢复」。
-- SFTP 右键菜单 / 拖拽实测（真实 OpenSSH + Xvfb）：本地 `abc.txt` 右键计算 MD5 为 `900150983cd24fb0d6963f7d28e17f72`、远端 `upload-me.txt` 计算 SHA-1 为 `4574bba3f1df9ba3862a02ff0b2c47a6b0f986fb`（结果窗口正常）；拖动本地 `drag_upload.txt` 到远端面板显示「上传」预览并成功出现在远端（17 B）；拖动远端 `download-me.txt` 到本地面板成功写入本地且内容正确（21 B）；拖到远端 `testdir` 目录行时上传至 `/home/lilac/testdir/drag_upload.txt`；同步记录计数与传输队列状态正常。
+- SFTP 右键菜单 / 拖拽实测（真实 OpenSSH + Xvfb）：本地 `abc.txt` 右键计算 MD5 为 `900150983cd24fb0d6963f7d28e17f72`、远端 `upload-me.txt` 计算 SHA-1 为 `4574bba3f1df9ba3862a02ff0b2c47a6b0f986fb`；远端文件夹 `testdir` 递归 SHA-256 列出 `drag_upload.txt` / `inside.txt` 摘要（与 `sha256sum` 一致）并生成目录汇总 `588b1066660dd74da6d4084f080537b9f5fd88703cd2e85579a1500fe4a00db9`，结果窗口标注「计算方式：远端服务器直接计算（仅传回摘要，不传输文件内容）」；拖动本地 `drag_upload.txt` 到远端面板显示「上传」预览并成功出现在远端（17 B）；拖动远端 `download-me.txt` 到本地面板成功写入本地且内容正确（21 B）；拖到远端 `testdir` 目录行时上传至 `/home/lilac/testdir/drag_upload.txt`；同步记录计数与传输队列状态正常。
 - 用户态内存安全实测：`DynamicSecret` 分片/密钥份额空闲不可访问、访问阈值轮转、分片篡改 AEAD 失败、并发与 panic fail-closed、`GuardedPage` 保护切换测试通过；运行时 `mprotect` 篡改自身 `.text` 一个字节即被 `image-text` 哈希检出，恢复后通过；合成 PE 重定位测试验证 DIR64/负偏移/异常重定位表处理；`strace -f` 跟踪下 `verify_now` 报告 `TracerPid`，`Store::open` 返回错误并阻止打开保险库；Xvfb 下首次主密码设置、解锁、等待超过 10 秒周期复检、锁定再解锁均正常。
 
 ## 已知限制 / 后续路线

@@ -92,7 +92,7 @@ Lilac 的安全加固分为两层：**当前已实现的用户态层**（`lilac-
 
 ## 5. 验证结果
 
-- 单元测试：`lilac-mem` 13 项、`lilac-integrity` 8 项全部通过（全工作区 190 项单元/集成测试 + 2 项文档测试通过）。
+- 单元测试：`lilac-mem` 13 项、`lilac-integrity` 8 项全部通过（全工作区 192 项单元/集成测试 + 2 项文档测试通过）。
   - 覆盖：`DynamicSecret` 空/短/长/Unicode 数据往返；空闲分片与密钥份额不可访问；访问阈值触发代数递增与轮转；手动轮转；分片篡改触发 AEAD 失败；并发访问串行化；panic 后 Mutex 中毒 fail-closed；`GuardedPage` 保护切换与随机非连续地址；`harden_process` 禁用 core dump 与 `PR_GET_DUMPABLE == 0`。
   - `lilac-integrity`：正常进程全部检查通过且代码段摘要存在；运行时用 `mprotect` 篡改自身 `.text` 一个字节后 `image-text` 检出哈希不匹配，恢复后再次通过；合成 PE 测试验证 `DIR64` 正/负加载偏移重定位、原磁盘字节不被修改及异常重定位表拒绝；致命/告警汇总逻辑测试。
 - 调试器检测实测：`strace -f cargo test -p lilac-integrity ...` 下，`verify_now()` 明确报告 `debugger：检测到调试器或跟踪：TracerPid=<pid>` 并使测试失败（符合预期）。

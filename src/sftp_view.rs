@@ -8,7 +8,10 @@
 //! - 底部：传输队列（逐文件进度条、速度、ETA、取消、清除）
 
 use crate::models::{format_eta, format_size, format_speed, format_timestamp_short};
-use crate::sftp_backend::{ChecksumFileResult, RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent};
+use crate::sftp_backend::{
+    ChecksumFileResult, ChecksumMethod, ChecksumTarget, RemoteEntryRow, SftpWorkerCommand,
+    SftpWorkerEvent,
+};
 use crate::ssh_backend::{PreparedConnection, UiEvent};
 use crate::strings::sftp as S;
 use crate::sync_records::{SyncRecord, SyncSessionMeta};
@@ -620,11 +623,18 @@ enum SftpDialog {
 struct ChecksumDialogState {
     side: PaneSide,
     algorithm: ChecksumAlgorithm,
-    /// (显示名称, 本地或远端路径)
-    files: Vec<(String, String)>,
+    target_count: usize,
     results: Vec<ChecksumFileResult>,
     loading: bool,
     request_id: u64,
+    method: Option<ChecksumMethod>,
+}
+
+#[derive(Clone)]
+struct LocalChecksumInput {
+    name: String,
+    path: PathBuf,
+    folder: Option<String>,
 }
 
 #[derive(Clone)]
@@ -826,28 +836,144 @@ fn checksum_local_file(path: &Path, algorithm: ChecksumAlgorithm) -> Result<(Str
 }
 
 fn checksum_local_files(
-    files: Vec<(String, PathBuf)>,
+    files: Vec<LocalChecksumInput>,
     algorithm: ChecksumAlgorithm,
 ) -> Vec<ChecksumFileResult> {
     files
         .into_iter()
-        .map(|(name, path)| match checksum_local_file(&path, algorithm) {
-            Ok((digest, size)) => ChecksumFileResult {
-                name,
-                path: path.to_string_lossy().into_owned(),
-                size: Some(size),
-                digest: Some(digest),
-                error: None,
-            },
-            Err(err) => ChecksumFileResult {
-                name,
-                path: path.to_string_lossy().into_owned(),
-                size: None,
-                digest: None,
-                error: Some(err),
-            },
+        .map(|LocalChecksumInput { name, path, folder }| {
+            match checksum_local_file(&path, algorithm) {
+                Ok((digest, size)) => ChecksumFileResult {
+                    name,
+                    path: path.to_string_lossy().into_owned(),
+                    size: Some(size),
+                    digest: Some(digest),
+                    error: None,
+                    folder,
+                    folder_summary: false,
+                },
+                Err(err) => ChecksumFileResult {
+                    name,
+                    path: path.to_string_lossy().into_owned(),
+                    size: None,
+                    digest: None,
+                    error: Some(err),
+                    folder,
+                    folder_summary: false,
+                },
+            }
         })
         .collect()
+}
+
+fn collect_local_folder_inputs(
+    root: &Path,
+    folder_name: &str,
+    out: &mut Vec<LocalChecksumInput>,
+) -> Result<(), String> {
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let read = std::fs::read_dir(&dir)
+            .map_err(|e| format!("无法读取本地目录 {}：{e}", dir.display()))?;
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if ft.is_dir() {
+                subdirs.push((path, rel));
+            } else if ft.is_file() {
+                if out.len() >= 50_000 {
+                    return Err("文件数量超过 50000，已停止收集。".into());
+                }
+                out.push(LocalChecksumInput {
+                    name: format!("{}/{}", folder_name.trim_end_matches('/'), rel),
+                    path,
+                    folder: Some(folder_name.to_string()),
+                });
+            }
+        }
+        subdirs.reverse();
+        stack.extend(subdirs);
+    }
+    Ok(())
+}
+
+/// 对选中的目录生成汇总校验值：按名称排序后，对每个文件的
+/// `摘要 + 相对路径` 行再次计算同算法摘要。
+fn finalize_checksum_results(
+    algorithm: ChecksumAlgorithm,
+    results: Vec<ChecksumFileResult>,
+) -> Vec<ChecksumFileResult> {
+    let mut folder_names: Vec<String> = Vec::new();
+    for result in &results {
+        if result.folder_summary || result.digest.is_none() {
+            continue;
+        }
+        if let Some(folder) = &result.folder
+            && !folder_names.iter().any(|name| name == folder)
+        {
+            folder_names.push(folder.clone());
+        }
+    }
+    let mut summaries = Vec::new();
+    for folder in folder_names {
+        let mut entries: Vec<&ChecksumFileResult> = results
+            .iter()
+            .filter(|result| {
+                !result.folder_summary
+                    && result.folder.as_deref() == Some(folder.as_str())
+                    && result.digest.is_some()
+            })
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let prefix = format!("{}/", folder.trim_end_matches('/'));
+        let mut hasher = ChecksumHasher::new(algorithm);
+        let mut had_size = false;
+        let mut total_size = 0u64;
+        for entry in &entries {
+            let rel = entry.name.strip_prefix(&prefix).unwrap_or(&entry.name);
+            let line = format!("{}  {}\n", entry.digest.as_deref().unwrap_or(""), rel);
+            hasher.update(line.as_bytes());
+            if let Some(size) = entry.size {
+                had_size = true;
+                total_size = total_size.saturating_add(size);
+            }
+        }
+        summaries.push(ChecksumFileResult {
+            name: format!("{} · 目录汇总", folder.trim_end_matches('/')),
+            path: format!("{}/", folder.trim_end_matches('/')),
+            size: if had_size { Some(total_size) } else { None },
+            digest: Some(hasher.finalize_hex()),
+            error: None,
+            folder: Some(folder),
+            folder_summary: true,
+        });
+    }
+    let mut rows: Vec<ChecksumFileResult> = results
+        .into_iter()
+        .filter(|result| !result.folder_summary)
+        .collect();
+    rows.sort_by(|a, b| a.folder.cmp(&b.folder).then_with(|| a.name.cmp(&b.name)));
+    summaries.sort_by(|a, b| a.name.cmp(&b.name));
+    summaries.extend(rows);
+    summaries
 }
 
 fn sftp_context_item(
@@ -1136,9 +1262,10 @@ impl SftpView {
             SftpWorkerEvent::ChecksumFinished {
                 request_id,
                 algorithm: _,
+                method,
                 results,
             } => {
-                self.finish_checksum(request_id, results, cx);
+                self.finish_checksum(request_id, results, Some(method), cx);
             }
         }
         cx.notify();
@@ -1897,31 +2024,11 @@ impl SftpView {
             PaneSide::Local => self.local.selected_rows(),
             PaneSide::Remote => self.remote.selected_rows(),
         };
-        let mut files: Vec<(String, String)> = Vec::new();
-        let mut skipped_dirs = 0usize;
-        for (_, row) in rows {
-            if row.is_dir {
-                skipped_dirs += 1;
-                continue;
-            }
-            let path = match side {
-                PaneSide::Local => Path::new(&self.local.cwd)
-                    .join(&row.name)
-                    .to_string_lossy()
-                    .into_owned(),
-                PaneSide::Remote => remote_join(&self.remote.cwd, &row.name),
-            };
-            files.push((row.name, path));
-        }
-        if files.is_empty() {
+        if rows.is_empty() {
             self.emit_toast(
                 ToastKind::Info,
                 S::CHECKSUM_TITLE,
-                if skipped_dirs > 0 {
-                    "文件夹不支持计算校验值，请选择文件。"
-                } else {
-                    "请先选择要计算校验值的文件。"
-                },
+                "请先选择要计算校验值的文件或文件夹。",
                 cx,
             );
             return;
@@ -1949,53 +2056,100 @@ impl SftpView {
         self.context_menu = None;
         self.checksum_request_seq += 1;
         let request_id = self.checksum_request_seq;
-        self.dialog = Some(SftpDialog::Checksum(ChecksumDialogState {
-            side,
-            algorithm,
-            files: files.clone(),
-            results: Vec::new(),
-            loading: true,
-            request_id,
-        }));
         match side {
             PaneSide::Local => {
-                let files_bg: Vec<(String, PathBuf)> = files
-                    .iter()
-                    .map(|(name, path)| (name.clone(), PathBuf::from(path)))
-                    .collect();
-                let error_files = files;
+                let local_cwd = PathBuf::from(&self.local.cwd);
+                let mut inputs: Vec<LocalChecksumInput> = Vec::new();
+                for (_, row) in rows {
+                    let path = local_cwd.join(&row.name);
+                    if row.is_dir {
+                        if let Err(err) = collect_local_folder_inputs(&path, &row.name, &mut inputs)
+                        {
+                            self.emit_toast(ToastKind::Error, S::CHECKSUM_TITLE, err, cx);
+                            return;
+                        }
+                    } else {
+                        inputs.push(LocalChecksumInput {
+                            name: row.name,
+                            path,
+                            folder: None,
+                        });
+                    }
+                }
+                if inputs.is_empty() {
+                    self.emit_toast(
+                        ToastKind::Info,
+                        S::CHECKSUM_TITLE,
+                        "所选文件夹为空或没有普通文件。",
+                        cx,
+                    );
+                    return;
+                }
+                let file_count = inputs.len();
+                self.dialog = Some(SftpDialog::Checksum(ChecksumDialogState {
+                    side,
+                    algorithm,
+                    target_count: file_count,
+                    results: Vec::new(),
+                    loading: true,
+                    request_id,
+                    method: None,
+                }));
+                let inputs_bg = inputs.clone();
+                let error_inputs = inputs;
                 if let Some(handle) = crate::runtime::handle() {
                     cx.spawn(async move |this, cx| {
                         let results = match handle
-                            .spawn_blocking(move || checksum_local_files(files_bg, algorithm))
+                            .spawn_blocking(move || checksum_local_files(inputs_bg, algorithm))
                             .await
                         {
                             Ok(results) => results,
-                            Err(err) => error_files
+                            Err(err) => error_inputs
                                 .into_iter()
-                                .map(|(name, path)| ChecksumFileResult {
-                                    name,
-                                    path,
+                                .map(|input| ChecksumFileResult {
+                                    name: input.name,
+                                    path: input.path.to_string_lossy().into_owned(),
                                     size: None,
                                     digest: None,
                                     error: Some(format!("校验任务异常中止：{err}")),
+                                    folder: input.folder,
+                                    folder_summary: false,
                                 })
                                 .collect(),
                         };
                         let _ = this.update(cx, |view, cx| {
-                            view.finish_checksum(request_id, results, cx);
+                            view.finish_checksum(request_id, results, None, cx);
                         });
                     })
                     .detach();
                 } else {
-                    let results = checksum_local_files(files_bg, algorithm);
-                    self.finish_checksum(request_id, results, cx);
+                    let results = checksum_local_files(inputs_bg, algorithm);
+                    self.finish_checksum(request_id, results, None, cx);
                 }
             }
             PaneSide::Remote => {
+                let remote_cwd = self.remote.cwd.clone();
+                let targets: Vec<ChecksumTarget> = rows
+                    .into_iter()
+                    .map(|(_, row)| ChecksumTarget {
+                        path: remote_join(&remote_cwd, &row.name),
+                        name: row.name,
+                        is_dir: row.is_dir,
+                    })
+                    .collect();
+                let target_count = targets.len();
+                self.dialog = Some(SftpDialog::Checksum(ChecksumDialogState {
+                    side,
+                    algorithm,
+                    target_count,
+                    results: Vec::new(),
+                    loading: true,
+                    request_id,
+                    method: None,
+                }));
                 self.send_worker(SftpWorkerCommand::Checksum {
                     request_id,
-                    files,
+                    targets,
                     algorithm,
                 });
             }
@@ -2007,13 +2161,15 @@ impl SftpView {
         &mut self,
         request_id: u64,
         results: Vec<ChecksumFileResult>,
+        method: Option<ChecksumMethod>,
         cx: &mut Context<Self>,
     ) {
         if let Some(SftpDialog::Checksum(state)) = self.dialog.as_mut()
             && state.request_id == request_id
         {
-            state.results = results;
+            state.results = finalize_checksum_results(state.algorithm, results);
             state.loading = false;
+            state.method = method;
             cx.notify();
         }
     }
@@ -3603,7 +3759,12 @@ impl SftpView {
             side_label(d.side),
             algorithm_label
         );
-        let file_count = d.files.len();
+        let target_count = d.target_count;
+        let loading_hint = if d.side == PaneSide::Local {
+            "本地文件在后台线程流式计算，不冻结界面。"
+        } else {
+            "优先在远端服务器直接计算并只传回摘要，不传输文件内容。"
+        };
 
         let body: AnyElement = if d.loading {
             div()
@@ -3618,7 +3779,7 @@ impl SftpView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(format!(
-                            "正在计算 {file_count} 个文件的 {algorithm_label} 校验值…"
+                            "正在计算 {target_count} 个文件/目录的 {algorithm_label} 校验值…"
                         )),
                 )
                 .child(
@@ -3626,7 +3787,8 @@ impl SftpView {
                         .text_size(px(11.5))
                         .text_color(theme.muted_foreground)
                         .text_center()
-                        .child("远端文件通过 SFTP 分块流式读取，不会先下载到本地磁盘。"),
+                        .whitespace_normal()
+                        .child(loading_hint),
                 )
                 .into_any_element()
         } else {
@@ -3634,7 +3796,7 @@ impl SftpView {
                 .id("sftp-checksum-results")
                 .v_flex()
                 .gap_2()
-                .max_h(px(340.))
+                .max_h(px(320.))
                 .overflow_y_scroll();
             if d.results.is_empty() {
                 list = list.child(
@@ -3645,12 +3807,19 @@ impl SftpView {
                 );
             }
             for (index, result) in d.results.iter().enumerate() {
+                let item_bg = if result.folder_summary {
+                    theme
+                        .primary
+                        .opacity(if theme.is_dark() { 0.18 } else { 0.10 })
+                } else {
+                    theme.muted.opacity(0.45)
+                };
                 let mut item = div()
                     .v_flex()
                     .gap_1()
                     .p(px(10.))
                     .rounded(px(9.))
-                    .bg(theme.muted.opacity(0.45))
+                    .bg(item_bg)
                     .child({
                         let mut head = div().h_flex().items_center().gap_2().child(
                             div()
@@ -3663,6 +3832,13 @@ impl SftpView {
                                 .overflow_hidden()
                                 .child(result.name.clone()),
                         );
+                        if result.folder_summary {
+                            head = head.child(pill(
+                                "目录汇总",
+                                theme.primary,
+                                theme.primary_foreground,
+                            ));
+                        }
                         if let Some(size) = result.size {
                             head = head.child(
                                 div()
@@ -3715,7 +3891,62 @@ impl SftpView {
                 }
                 list = list.child(item);
             }
-            list.into_any_element()
+            let has_folders = d.results.iter().any(|result| result.folder.is_some());
+            let method_note = if d.side == PaneSide::Local {
+                Some((
+                    "计算方式：本地磁盘流式计算（后台线程）".to_string(),
+                    theme.muted_foreground,
+                    IconName::Monitor,
+                ))
+            } else {
+                match d.method {
+                    Some(ChecksumMethod::Remote) => Some((
+                        "计算方式：远端服务器直接计算（仅传回摘要，不传输文件内容）".to_string(),
+                        theme.success,
+                        IconName::Server,
+                    )),
+                    Some(ChecksumMethod::SftpStream) => Some((
+                        "计算方式：远端缺少可用校验工具，已回退 SFTP 流式读取（会消耗带宽）"
+                            .to_string(),
+                        theme.warning,
+                        IconName::CircleAlert,
+                    )),
+                    None => None,
+                }
+            };
+            let mut content = div().v_flex().gap_3().child(list);
+            if let Some((text, color, icon_name)) = method_note {
+                content = content.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(color.opacity(0.09))
+                        .child(icon(icon_name, 13., color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(11.5))
+                                .text_color(color)
+                                .child(text),
+                        ),
+                );
+            }
+            if has_folders {
+                content = content.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_normal()
+                        .child("目录汇总校验值 = 对按路径排序的每个文件「摘要 + 相对路径」再次计算同算法摘要。"),
+                );
+            }
+            content.into_any_element()
         };
 
         let all_text = if d.loading {
@@ -3729,10 +3960,7 @@ impl SftpView {
                         .map(|digest| format!("{digest}  {algorithm_label}  {}", r.name))
                 })
                 .collect::<Vec<_>>()
-                .join(
-                    "
-",
-                )
+                .join("\n")
         };
 
         let footer = div()
@@ -4703,7 +4931,12 @@ impl Render for SftpView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChecksumAlgorithm, checksum_local_files};
+    use super::{
+        ChecksumAlgorithm, LocalChecksumInput, checksum_local_files, collect_local_folder_inputs,
+        finalize_checksum_results,
+    };
+    use lilac_sftp::ChecksumHasher;
+    use std::path::PathBuf;
 
     #[test]
     fn local_checksum_files_known_vectors_and_errors() {
@@ -4713,11 +4946,13 @@ mod tests {
         std::fs::write(&abc, b"abc").unwrap();
         let missing = dir.join("missing.txt");
 
+        let input = |name: &str, path: PathBuf| LocalChecksumInput {
+            name: name.to_string(),
+            path,
+            folder: None,
+        };
         let md5 = checksum_local_files(
-            vec![
-                ("abc.txt".into(), abc.clone()),
-                ("missing.txt".into(), missing),
-            ],
+            vec![input("abc.txt", abc.clone()), input("missing.txt", missing)],
             ChecksumAlgorithm::Md5,
         );
         assert_eq!(md5.len(), 2);
@@ -4730,16 +4965,64 @@ mod tests {
         assert!(md5[1].digest.is_none());
         assert!(md5[1].error.as_deref().unwrap().contains("无法打开文件"));
 
-        let sha1 = checksum_local_files(vec![("abc".into(), abc.clone())], ChecksumAlgorithm::Sha1);
+        let sha1 = checksum_local_files(vec![input("abc", abc.clone())], ChecksumAlgorithm::Sha1);
         assert_eq!(
             sha1[0].digest.as_deref(),
             Some("a9993e364706816aba3e25717850c26c9cd0d89d")
         );
-        let sha256 = checksum_local_files(vec![("abc".into(), abc)], ChecksumAlgorithm::Sha256);
+        let sha256 = checksum_local_files(vec![input("abc", abc)], ChecksumAlgorithm::Sha256);
         assert_eq!(
             sha256[0].digest.as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_folder_checksum_collects_recursively_and_builds_summary() {
+        let dir = std::env::temp_dir().join(crate::runtime::next_id("lilac-checksum-folder-test"));
+        let folder = dir.join("my folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"abc").unwrap();
+        std::fs::write(folder.join("sub").join("b.txt"), b"xyz").unwrap();
+
+        let mut inputs = Vec::new();
+        collect_local_folder_inputs(&folder, "my folder", &mut inputs).unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs.iter().any(|i| i.name == "my folder/a.txt"));
+        assert!(inputs.iter().any(|i| i.name == "my folder/sub/b.txt"));
+        assert!(
+            inputs
+                .iter()
+                .all(|i| i.folder.as_deref() == Some("my folder"))
+        );
+
+        let raw = checksum_local_files(inputs, ChecksumAlgorithm::Sha256);
+        let results = finalize_checksum_results(ChecksumAlgorithm::Sha256, raw);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].folder_summary);
+        assert_eq!(results[0].name, "my folder · 目录汇总");
+        assert_eq!(results[0].size, Some(6));
+
+        let mut expected = ChecksumHasher::new(ChecksumAlgorithm::Sha256);
+        for (digest, rel) in [
+            (
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "a.txt",
+            ),
+            (
+                "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282",
+                "sub/b.txt",
+            ),
+        ] {
+            expected.update(format!("{digest}  {rel}\n").as_bytes());
+        }
+        assert_eq!(
+            results[0].digest.as_deref(),
+            Some(expected.finalize_hex().as_str())
+        );
+        let file_names: Vec<&str> = results[1..].iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(file_names, vec!["my folder/a.txt", "my folder/sub/b.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
