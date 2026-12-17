@@ -37,6 +37,12 @@ pub use options::{
 /// Key context attached to the terminal element (for app-level keybindings).
 pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
 
+gpui_kit::actions!(lilac_terminal_view, [TerminalTab, TerminalBackTab]);
+
+/// Marker global ensuring terminal keybindings are registered once per app.
+struct TerminalKeyBindingsRegistered;
+impl Global for TerminalKeyBindingsRegistered {}
+
 fn lock(engine: &SharedEngine) -> MutexGuard<'_, TerminalEngine> {
     engine
         .lock()
@@ -225,6 +231,17 @@ impl TerminalView {
         callbacks: TerminalCallbacks,
         cx: &mut Context<Self>,
     ) -> Self {
+        // `gpui-base`'s Root binds Tab/Shift-Tab to focus traversal in the
+        // `Root` context. Register more specific bindings in the `Terminal`
+        // context so Tab/Shift-Tab reach the remote shell (readline/path
+        // completion) instead of moving focus to another widget.
+        if !cx.has_global::<TerminalKeyBindingsRegistered>() {
+            cx.bind_keys([
+                KeyBinding::new("tab", TerminalTab, Some(TERMINAL_KEY_CONTEXT)),
+                KeyBinding::new("shift-tab", TerminalBackTab, Some(TERMINAL_KEY_CONTEXT)),
+            ]);
+            cx.set_global(TerminalKeyBindingsRegistered);
+        }
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let focus_handle = cx.focus_handle();
@@ -724,9 +741,17 @@ impl TerminalView {
 
         let mapped =
             keys::map_keystroke(&keystroke.key, keystroke.key_char.as_deref(), mods, is_mac);
+        if self.send_mapped_key(&mapped, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Encode and send a mapped key to the remote terminal. Returns whether
+    /// bytes were produced.
+    fn send_mapped_key(&mut self, mapped: &MappedKey, cx: &mut Context<Self>) -> bool {
         let encoded = {
             let mut engine = lock(&self.engine);
-            let encoded = backend::encode_key(&engine, &mapped);
+            let encoded = backend::encode_key(&engine, mapped);
             if encoded.is_some() {
                 backend::scroll_to_bottom(&mut engine);
             }
@@ -735,8 +760,38 @@ impl TerminalView {
         if let Some(bytes) = encoded {
             self.reset_cursor_blink(cx);
             self.send_bytes(&bytes);
-            cx.stop_propagation();
+            true
+        } else {
+            false
         }
+    }
+
+    fn send_action_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        let mut modifiers = Modifiers::default();
+        modifiers.shift = shift;
+        let mods = Mods::from_gpui(modifiers);
+        let is_mac = cfg!(target_os = "macos");
+        let mapped = keys::map_keystroke("tab", None, mods, is_mac);
+        let _ = self.send_mapped_key(&mapped, cx);
+    }
+
+    fn on_terminal_tab(&mut self, _: &TerminalTab, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            self.send_action_tab(false, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_terminal_back_tab(
+        &mut self,
+        _: &TerminalBackTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_open {
+            self.send_action_tab(true, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn send_text_input(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1370,6 +1425,8 @@ impl Render for TerminalView {
                     .size_full()
                     .cursor_text()
                     .on_key_down(cx.listener(Self::on_key_down))
+                    .on_action(cx.listener(Self::on_terminal_tab))
+                    .on_action(cx.listener(Self::on_terminal_back_tab))
                     .child(element),
             )
             .when(search_open, |root| root.child(self.render_search_bar(cx)))

@@ -326,6 +326,22 @@ mod tests {
     }
 
     #[test]
+    fn tab_is_not_an_app_shortcut_and_maps_to_tab_key() {
+        let plain = mods(false, false, false, false);
+        assert_eq!(shortcut_for("tab", plain, false), None);
+        assert_eq!(
+            shortcut_for("tab", mods(false, false, true, false), false),
+            None
+        );
+        let mapped = map_keystroke("tab", None, plain, false);
+        assert_eq!(mapped.key, "tab");
+        assert_eq!(mapped.text, None);
+        let back = map_keystroke("tab", None, mods(false, false, true, false), false);
+        assert_eq!(back.key, "tab");
+        assert!(back.shift);
+    }
+
+    #[test]
     fn mods_from_gpui() {
         let gpui = Modifiers {
             control: true,
