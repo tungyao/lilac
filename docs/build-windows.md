@@ -281,9 +281,9 @@ Linux 构建/运行依赖（Ubuntu 24.04）：
 
 ---
 
-## 6. 最终应用实测（2026-12-16）
+## 6. 最终应用实测（2026-12-17）
 
-上面 §2.3 的 12.76 MiB 是初始占位窗口的基线；接入全部业务代码（`src/` 约 1.8 万行 + 6 个核心 crate）后的最终 release 交叉构建结果：
+上面 §2.3 的 12.76 MiB 是初始占位窗口的基线；接入全部业务代码（`src/` 约 1.9 万行 + 8 个核心 crate，含用户态安全 crate `lilac-mem` / `lilac-integrity`）后的最终 release 交叉构建结果：
 
 ```bash
 CARGO_TARGET_DIR=/tmp/opencode/target-win ./scripts/build-windows-cross.sh --release
@@ -291,10 +291,10 @@ CARGO_TARGET_DIR=/tmp/opencode/target-win ./scripts/build-windows-cross.sh --rel
 
 | 项目 | 结果 |
 |---|---|
-| 构建耗时（增量，仅 root 包重编译 + 链接；含 SFTP 多选/同步浏览/传输备份/同步记录窗口） | 1m26s |
-| `dist/lilac.exe` | **31,245,312 bytes（29.80 MiB）** |
-| 便携 zip `dist/lilac-0.1.0-windows-x64-portable.zip` | 13,100,890 bytes（12.5 MiB，含 exe + README.md） |
-| SHA-256 (`lilac.exe`) | `0e8d3bbf22984079bc81abb8d412763d8c8fc8984b5797aea3faff01b93eca16` |
+| 构建耗时（增量重编译 + 链接；含 SFTP 全部功能与用户态动态秘密内存/完整性校验） | 4m26s |
+| `dist/lilac.exe` | **31,316,480 bytes（29.87 MiB）** |
+| 便携 zip `dist/lilac-0.1.0-windows-x64-portable.zip` | 13,133,813 bytes（12.5 MiB，含 exe + README.md） |
+| SHA-256 (`lilac.exe`) | `cf465059cf4edda33ab523b50bf32c5471cd61d11155311ff91621e41df36023` |
 | PE | `PE32+ executable (GUI) x86-64, for MS Windows, 11 sections`（`windows_subsystem = "windows"`，无控制台窗口） |
 | 导入 DLL | 全部为 Windows 系统 DLL（kernel32/user32/gdi32/d3d11/dxgi/dwrite/dcomp/dwmapi/comctl32/ole32/crypt32/secur32/ws2_32/msvcrt 等），无 MinGW 运行库 DLL |
 

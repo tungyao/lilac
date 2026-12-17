@@ -47,6 +47,9 @@ pub enum VaultError {
     /// AEAD authentication failed while decrypting a secret.
     #[error("secret decryption failed")]
     DecryptionFailed,
+    /// Guarded secret memory allocation / protection failed.
+    #[error("secure memory error: {0}")]
+    SecureMemory(String),
     /// The secret row was encrypted with an unsupported key version.
     #[error("unsupported secret key version {0}")]
     UnsupportedKeyVersion(i64),

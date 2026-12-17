@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
+use zeroize::Zeroizing;
 
 /// 侧栏当前面板。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +317,21 @@ impl LilacApp {
             app.focus_entity_input(&input, window, cx);
         }
 
+        // 周期性内存完整性扫描（仅保险库解锁状态下执行）；失败时自动锁定并清空秘密。
+        let sweep_tx = app.event_tx.clone();
+        if let Some(handle) = crate::runtime::handle() {
+            handle.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(10));
+                interval.tick().await; // consume the immediate first tick
+                loop {
+                    interval.tick().await;
+                    if sweep_tx.send(UiEvent::SecuritySweep).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
         // 后台会话事件循环：把 SSH/SFTP 任务事件转成 UI 更新（带窗口上下文，可弹出对话框）。
         cx.spawn(async move |this, cx| {
             while let Some(event) = event_rx.recv().await {
@@ -516,7 +532,8 @@ impl LilacApp {
             .value()
             .trim()
             .to_string();
-        let proxy_password = self.settings_proxy_password.read(cx).value().to_string();
+        let proxy_password =
+            Zeroizing::new(self.settings_proxy_password.read(cx).value().to_string());
 
         self.settings.terminal_font_family = font_family;
         self.settings.proxy_host = proxy_host;
@@ -524,8 +541,12 @@ impl LilacApp {
         self.settings.proxy_username = proxy_username;
         let result = (|| -> Result<(), String> {
             if !proxy_password.is_empty() {
-                self.store
-                    .set_secret("app", "settings", "proxy_password", &proxy_password)?;
+                self.store.set_secret(
+                    "app",
+                    "settings",
+                    "proxy_password",
+                    proxy_password.as_str(),
+                )?;
             }
             self.persist_settings(cx)?;
             Ok(())
@@ -651,6 +672,21 @@ impl LilacApp {
 
     // ------------------------------------------------------------ 锁定 / 解锁
 
+    /// 用户态内存完整性门禁：解锁、连接、打开 SFTP 前强制重新校验。
+    /// 校验失败时锁定保险库、关闭会话并提示用户。
+    fn ensure_integrity(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Err(msg) = self.store.check_integrity(true) {
+            if !self.store.is_locked() {
+                self.lock_vault(window, cx);
+            }
+            self.add_toast(ToastKind::Error, "内存完整性校验失败", msg, cx);
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
     pub fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.is_locked() {
             return;
@@ -692,13 +728,13 @@ impl LilacApp {
     }
 
     pub fn submit_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let password = self.unlock_password.read(cx).value().to_string();
+        let password = Zeroizing::new(self.unlock_password.read(cx).value().to_string());
         if password.is_empty() {
             self.unlock_error = Some(unlock_strings::ERR_EMPTY.into());
             cx.notify();
             return;
         }
-        match self.store.unlock_with_password(&password) {
+        match self.store.unlock_with_password(password.as_str()) {
             Ok(()) => self.finish_unlock(window, cx),
             Err(err) => {
                 self.unlock_error = Some(err);
@@ -739,19 +775,19 @@ impl LilacApp {
 
     /// 首次使用且保险库尚无任何保护（无钥匙串包裹）时：设置主密码并进入应用。
     pub fn submit_initial_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pw1 = self.unlock_password.read(cx).value().to_string();
-        let pw2 = self.unlock_confirm.read(cx).value().to_string();
+        let pw1 = Zeroizing::new(self.unlock_password.read(cx).value().to_string());
+        let pw2 = Zeroizing::new(self.unlock_confirm.read(cx).value().to_string());
         if pw1.chars().count() < 8 {
             self.unlock_error = Some(unlock_strings::ERR_SHORT.into());
             cx.notify();
             return;
         }
-        if pw1 != pw2 {
+        if pw1.as_str() != pw2.as_str() {
             self.unlock_error = Some(unlock_strings::ERR_MISMATCH.into());
             cx.notify();
             return;
         }
-        match self.store.enable_master_password(&pw1) {
+        match self.store.enable_master_password(pw1.as_str()) {
             Ok(()) => {
                 self.unlock_error = None;
                 let input = self.unlock_password.clone();
@@ -1004,17 +1040,19 @@ impl LilacApp {
         let new_id = copy.id.clone();
         let new_name = copy.name.clone();
         if let Ok(Some(pw)) = self.store.get_secret("host", host_id, "password") {
-            let _ = self.store.set_secret("host", &new_id, "password", &pw);
+            let _ = self
+                .store
+                .set_secret("host", &new_id, "password", pw.as_str());
         }
         if let Ok(Some(src_secret)) = self.store.get_secret("host", host_id, "totp_secret") {
             let _ = self
                 .store
-                .set_secret("host", &new_id, "totp_secret", &src_secret);
+                .set_secret("host", &new_id, "totp_secret", src_secret.as_str());
         }
         if let Ok(Some(proxy_pw)) = self.store.get_secret("host", host_id, "proxy_password") {
             let _ = self
                 .store
-                .set_secret("host", &new_id, "proxy_password", &proxy_pw);
+                .set_secret("host", &new_id, "proxy_password", proxy_pw.as_str());
         }
         match self.store.upsert_host(copy) {
             Ok(()) => {
@@ -1255,6 +1293,9 @@ impl LilacApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.ensure_integrity(window, cx) {
+            return;
+        }
         let is_saved_host = self.hosts.iter().any(|h| h.id == host.id);
         // 已打开同一主机的终端则直接切换过去
         if is_saved_host
@@ -1581,6 +1622,21 @@ impl LilacApp {
                 self.focus_entity_input(&focus_target, window, cx);
                 cx.notify();
             }
+            UiEvent::SecuritySweep => {
+                if self.store.is_locked() {
+                    return;
+                }
+                if let Err(err) = lilac_integrity::security_gate(Duration::ZERO) {
+                    self.lock_vault(window, cx);
+                    self.add_toast(
+                        ToastKind::Error,
+                        "内存完整性校验失败",
+                        format!("{}（已自动锁定保险库并清除秘密）", err.message()),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
             UiEvent::Finished { term_id, status } => {
                 let mut failure = None;
                 if let Some(tab) = self.terminals.iter_mut().find(|t| t.id == term_id) {
@@ -1817,6 +1873,9 @@ impl LilacApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.ensure_integrity(window, cx) {
+            return;
+        }
         let mut prepared: Option<ssh_backend::PreparedConnection> = None;
         let info = if let Some(id) = host_id {
             let Some(host) = self.hosts.iter().find(|h| h.id == id).cloned() else {

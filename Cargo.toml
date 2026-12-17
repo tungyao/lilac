@@ -14,6 +14,8 @@ members = [
     "crates/lilac-term",
     "crates/lilac-import",
     "crates/lilac-terminal-view",
+    "crates/lilac-mem",
+    "crates/lilac-integrity",
 ]
 resolver = "3"
 
@@ -71,6 +73,8 @@ lilac-vault = { path = "crates/lilac-vault" }
 lilac-term = { path = "crates/lilac-term" }
 lilac-import = { path = "crates/lilac-import" }
 lilac-terminal-view = { path = "crates/lilac-terminal-view" }
+lilac-mem = { path = "crates/lilac-mem" }
+lilac-integrity = { path = "crates/lilac-integrity" }
 
 [dependencies]
 gpui-kit = { workspace = true }
@@ -80,6 +84,8 @@ lilac-vault = { workspace = true }
 lilac-term = { workspace = true }
 lilac-import = { workspace = true }
 lilac-terminal-view = { workspace = true }
+lilac-mem = { workspace = true }
+lilac-integrity = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }

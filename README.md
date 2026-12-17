@@ -37,7 +37,12 @@
 **本地加密保险库（`lilac-vault`）**
 - `vault.db`（SQLite）存主机/分组/凭据/转发规则/known_hosts/设置；秘密逐字段加密。
 - 信封加密：随机 256-bit DEK；OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）或主密码（Argon2id m=64MiB t=3 p=1）+ XChaCha20-Poly1305 包裹；每个秘密独立随机 24B nonce + AAD 绑定字段。
-- 首次运行在无钥匙串环境（如无头 Linux）进入「设置主密码」页；支持手动锁定、空闲自动锁定（`Vault::lock` 清零密钥）；忘记主密码不可恢复（界面已明示）。
+- 首次运行在无钥匙串环境（如无头 Linux）进入「设置主密码」页；支持手动锁定（`Vault::lock` 丢弃动态秘密内存并擦除 DEK 全部分片，解锁态每 10 秒完整性扫描失败时也会自动锁定）；忘记主密码不可恢复（界面已明示）。
+
+**用户态内存安全（`lilac-mem` / `lilac-integrity`）**
+- **动态秘密内存**：保险库 DEK 存于 `DynamicSecret`——XChaCha20-Poly1305 加密后拆成 3 个随机独立 guarded page 分片，密钥再以 XOR 拆成 2 个独立 guarded page 份额；页前后随机守卫页、`mlock`/`VirtualLock` 锁页、Linux `MADV_DONTDUMP`/`MADV_WIPEONFORK`，空闲时全部 `PROT_NONE`/`PAGE_NOACCESS`；读取时仅在临时 guarded scratch 页短暂解密并立即擦除；每 16 次访问或 30 秒自动轮换密钥/nonce 到新随机页并擦除旧页；任一分片被改触发 AEAD 校验失败；`Debug` 脱敏、panic 中毒 fail-closed。
+- **额外内存完整性校验（门禁）**：启动进程加固（Unix 禁用 core dump / Linux `PR_SET_DUMPABLE=0` / Windows 关闭错误弹窗）；打开保险库、解锁、保存主密码、建立终端连接、打开 SFTP 前强制全新校验，所有秘密读写再经过 2 秒缓存门禁；解锁态每 10 秒后台复检，失败立即锁定保险库、关闭会话并提示。检查项：Linux `TracerPid` / Windows `IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、`NtQueryInformationProcess`（DebugPort/DebugObjectHandle/DebugFlags）与内核调试状态；ELF64/PE32+ 可执行节磁盘与进程内存 SHA-256 对比（发现 inline hook/热补丁）；自身映像 RWX 映射为致命、其它 RWX 仅告警；`LD_PRELOAD` 等预加载环境变量告警。
+- 威胁模型、机制细节与实测记录见 [`docs/security.md`](docs/security.md)。当前为**用户态层**；内核句柄剥离驱动、CR3/EPT 隐藏页、Windows Hello/TPM 硬件托管与签名清单为后续阶段。
 
 **界面**
 - GPUI + `gpui-kit 1.0.0`（GPUI 0.3.0 + gpui-component 1.0）：默认 **Lavender Light** 白紫主题（`#FAF8FF` 底 / `#6D4AFF` 主色 / `#EDE7FF` 强调），另有 Lavender Dark 与跟随系统；Lucide 图标按需内嵌（控制体积）。
@@ -88,19 +93,22 @@ crates/lilac-vault/           加密保险库：SQLite + Argon2id/XChaCha20-Poly
 crates/lilac-term/            终端内核：alacritty_terminal、Kitty 键盘、鼠标、选择、搜索、OSC 52（19 测试）
 crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、IME、搜索条（22 测试）
 crates/lilac-import/          PuTTY / WinSCP / OpenSSH / PPK 导入（16 测试）
-docs/                         调研、架构契约、各模块 notes、Windows 构建文档、截图
+crates/lilac-mem/             用户态动态秘密内存：guard page、锁页、加密分片与自动轮转（13 测试）
+crates/lilac-integrity/       用户态完整性校验：调试器、代码段哈希、RWX 扫描与门禁（6 测试）
+docs/                         调研、架构契约、安全文档、各模块 notes、Windows 构建文档、截图
 packaging/ scripts/ .github/ 图标、Windows 清单与 shader、构建脚本、CI
 dev/                          本地 sshd 联调脚本
 ```
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 40（含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22、`lilac` 应用模型与同步记录 9，共 **166 项通过**。
-- 构建产物：Windows `dist/lilac.exe` 31,245,312 字节（29.8 MiB，便携 zip 12.5 MB）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 39（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22（另 1 文档测试）、`lilac` 应用模型与同步记录 9、`lilac-mem` 13、`lilac-integrity` 6，共 **184 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 31,316,480 字节（29.87 MiB，便携 zip 13,133,813 字节 / 12.5 MiB，SHA-256 `cf465059cf4edda33ab523b50bf32c5471cd61d11155311ff91621e41df36023`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
 - SFTP 新功能实测（真实 OpenSSH + Xvfb）：全选 / Ctrl 多选并批量上传；开启同步浏览后本地进入 `testdir` 远端自动跟随 `/home/lilac/testdir`；上传覆盖前备份远端旧内容、下载覆盖前备份本地旧内容（备份文件内容与索引核对一致）；点击标题栏「同步记录」打开独立窗口，恢复本地旧文件与远端旧文件均成功写回，记录状态变为「已恢复」。
+- 用户态内存安全实测：`DynamicSecret` 分片/密钥份额空闲不可访问、访问阈值轮转、分片篡改 AEAD 失败、并发与 panic fail-closed、`GuardedPage` 保护切换测试通过；运行时 `mprotect` 篡改自身 `.text` 一个字节即被 `image-text` 哈希检出，恢复后通过；`strace -f` 跟踪下 `verify_now` 报告 `TracerPid`，`Store::open` 返回错误并阻止打开保险库；Xvfb 下首次主密码设置、解锁、等待超过 10 秒周期复检、锁定再解锁均正常。
 
 ## 已知限制 / 后续路线
 
@@ -108,6 +116,7 @@ dev/                          本地 sshd 联调脚本
 - **SFTP 冲突交互**：引擎支持 Ask/Overwrite/Skip/Rename/Resume；界面暂未提供逐文件冲突选择弹窗——开启「传输备份」时先备份再覆盖（Overwrite），关闭时目标已存在则跳过（Skip）；暂无系统级拖放。
 - **远端恢复会话**：上传方向（远端旧文件）的备份恢复需要主窗口仍有已连接同一主机的 SFTP 标签页；若已关闭该标签，请重新打开该主机的 SFTP 后再在同步记录窗口中点击恢复（本地下载备份的恢复不受限制）。
 - **状态栏延迟**：尚未测 RTT，显示“延迟 —”。
+- **安全边界（当前仅用户态）**：动态秘密页与完整性校验不能防管理员/SYSTEM、内核调试器、内核驱动、EPT/hypervisor 或物理接触；启动前直接替换磁盘可执行文件尚未由签名清单/内核校验覆盖；内核守卫驱动（句柄剥离/通知回调/内核扫描）、CR3 漂移/EPT 隐藏页、Windows Hello/TPM 硬件托管、剪贴板自动清除/截屏排除尚未实现（见 [`docs/security.md`](docs/security.md)）。
 - 暂未包含：本地终端、Telnet/串口、ZMODEM、内置文本编辑器、FIDO2 `sk-*` 安全密钥、Agent 转发开关、自动更新与代码签名。
 - **Windows 真机运行**尚未由本机验证（本机为无显示 Linux，仅完成交叉构建与 Linux/Xvfb 实测）；首次在 Windows 上运行时若遇 GPUI 平台问题请优先按 `docs/build-windows.md` 排障。
 - macOS 未构建/验证。
@@ -117,6 +126,7 @@ dev/                          本地 sshd 联调脚本
 - [`docs/research.md`](docs/research.md) — 方案调研与选型对比
 - [`docs/architecture.md`](docs/architecture.md) — 模块契约与归属
 - [`docs/build-windows.md`](docs/build-windows.md) — Windows 原生与交叉构建、排错
+- [`docs/security.md`](docs/security.md) — 用户态动态秘密内存与内存完整性校验、威胁模型与后续内核/EPT 路线
 - [`docs/notes-*.md`](docs) — 各 crate 的 API 与设计说明
 
 ## 许可

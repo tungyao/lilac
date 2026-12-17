@@ -57,6 +57,8 @@ pub enum UiEvent {
         title: String,
         message: String,
     },
+    /// 周期触发的用户态内存完整性扫描。
+    SecuritySweep,
 }
 
 /// 准备好的连接参数（全部可 `Send` 到 Tokio 任务）。
@@ -92,7 +94,7 @@ fn build_totp(store: &Store, host: &HostEntry) -> Result<Option<TotpConfig>, Pre
         .map_err(prep_msg)?
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| prep_msg("此主机已启用 TOTP，但保险库中没有 TOTP 密钥；请编辑主机填写。"))?;
-    TotpConfig::sha1(secret)
+    TotpConfig::sha1(secret.as_str().to_owned())
         .map(Some)
         .map_err(|e| prep_msg(format!("TOTP 密钥无效：{e}")))
 }
@@ -139,7 +141,7 @@ fn build_target_methods(
         }
         HostAuthUi::Password => {
             let password = match password_override {
-                Some(pw) => Some(pw.to_string()),
+                Some(pw) => Some(Zeroizing::new(pw.to_string())),
                 None => store
                     .get_secret("host", &host.id, "password")
                     .map_err(prep_msg)?,
@@ -147,11 +149,10 @@ fn build_target_methods(
             let Some(password) = password else {
                 return Err(PrepError::NeedPassword);
             };
-            let zero = Zeroizing::new(password);
-            methods.push(AuthMethod::Password(zero.clone()));
+            methods.push(AuthMethod::Password(password.clone()));
             if let Some(totp) = build_totp(store, host)? {
                 methods.push(AuthMethod::KeyboardInteractive {
-                    password: Some(zero),
+                    password: Some(password),
                     totp: Some(totp),
                 });
             }
@@ -172,11 +173,10 @@ fn build_target_methods(
                         .ok_or_else(|| {
                             prep_msg(format!("凭据「{}」中没有保存密码。", cred.name))
                         })?;
-                    let zero = Zeroizing::new(password);
-                    methods.push(AuthMethod::Password(zero.clone()));
+                    methods.push(AuthMethod::Password(password.clone()));
                     if let Some(totp) = build_totp(store, host)? {
                         methods.push(AuthMethod::KeyboardInteractive {
-                            password: Some(zero),
+                            password: Some(password),
                             totp: Some(totp),
                         });
                     }
@@ -193,10 +193,13 @@ fn build_target_methods(
                         .get_secret("credential", credential_id, "passphrase")
                         .map_err(prep_msg)?
                         .filter(|p| !p.is_empty());
-                    let effective_pass = passphrase_override.map(|s| s.to_string()).or(stored_pass);
+                    let effective_pass = match passphrase_override {
+                        Some(pass) => Some(Zeroizing::new(pass.to_string())),
+                        None => stored_pass,
+                    };
                     methods.push(parse_key_method(
-                        &key_text,
-                        effective_pass.as_deref(),
+                        key_text.as_str(),
+                        effective_pass.as_deref().map(String::as_str),
                         credential_id,
                     )?);
                 }
@@ -230,7 +233,7 @@ fn build_jump_auth(
         }
         HostAuthUi::Password => {
             if let Ok(Some(pw)) = store.get_secret("host", &jump.id, "password") {
-                methods.push(AuthMethod::Password(Zeroizing::new(pw)));
+                methods.push(AuthMethod::Password(pw));
             } else {
                 methods.push(AuthMethod::None);
                 methods.push(AuthMethod::Agent);
@@ -246,7 +249,7 @@ fn build_jump_auth(
                         if let Ok(Some(pw)) =
                             store.get_secret("credential", credential_id, "password")
                         {
-                            methods.push(AuthMethod::Password(Zeroizing::new(pw)));
+                            methods.push(AuthMethod::Password(pw));
                         } else {
                             methods.push(AuthMethod::None);
                             methods.push(AuthMethod::Agent);
@@ -263,9 +266,11 @@ fn build_jump_auth(
                             .flatten();
                         match key_text {
                             Some(text) => {
-                                if let Ok(method) =
-                                    parse_key_method(&text, pass.as_deref(), credential_id)
-                                {
+                                if let Ok(method) = parse_key_method(
+                                    text.as_str(),
+                                    pass.as_deref().map(String::as_str),
+                                    credential_id,
+                                ) {
                                     methods.push(method);
                                 } else {
                                     methods.push(AuthMethod::Agent);
@@ -299,6 +304,7 @@ pub fn prepare_connection(
     password_override: Option<&str>,
     passphrase_override: Option<&str>,
 ) -> Result<PreparedConnection, PrepError> {
+    store.check_integrity(false).map_err(prep_msg)?;
     let (methods, username) = build_target_methods(
         store,
         host,
@@ -339,7 +345,6 @@ pub fn prepare_connection(
                 store
                     .get_secret("host", &host.id, "proxy_password")
                     .map_err(prep_msg)?
-                    .map(Zeroizing::new)
             } else {
                 None
             };

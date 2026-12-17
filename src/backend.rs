@@ -19,6 +19,8 @@ use lilac_vault::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// 数据目录：`LILAC_DATA_DIR` 环境变量优先，否则使用平台数据目录下的 `lilac`。
 pub fn resolve_data_dir() -> PathBuf {
@@ -76,6 +78,12 @@ impl Store {
             init_error: None,
             open_warning: None,
         };
+        if let Err(err) = lilac_integrity::security_gate(Duration::ZERO) {
+            let msg = format!("内存完整性校验失败，已阻止访问保险库：{}", err.message());
+            store.init_error = Some(msg.clone());
+            store.open_warning = Some(msg);
+            return store;
+        }
         match Vault::open(data_dir) {
             Ok(vault) => {
                 store.vault = Some(vault);
@@ -107,6 +115,20 @@ impl Store {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// 执行用户态内存完整性校验（调试器/代码段哈希/RWX 扫描）。
+    ///
+    /// `fresh == true` 时强制重新扫描；否则允许使用极短缓存以减少凭据读取开销。
+    pub fn check_integrity(&self, fresh: bool) -> Result<(), String> {
+        let max_age = if fresh {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(2)
+        };
+        lilac_integrity::security_gate(max_age)
+            .map(|_| ())
+            .map_err(|err| format!("内存完整性校验失败：{}", err.message()))
     }
 
     /// `lilac-ssh` 的 `known_hosts` 文件路径（Lilac 自有文件，不写 `~/.ssh`）。
@@ -192,6 +214,7 @@ impl Store {
         if password.is_empty() {
             return Err("请输入主密码。".into());
         }
+        self.check_integrity(true)?;
         let vault = self
             .vault
             .as_mut()
@@ -202,6 +225,7 @@ impl Store {
     }
 
     pub fn unlock_with_keychain(&mut self) -> Result<(), String> {
+        self.check_integrity(true)?;
         let vault = self
             .vault
             .as_mut()
@@ -215,6 +239,7 @@ impl Store {
         if password.chars().count() < 8 {
             return Err("主密码至少需要 8 个字符。".into());
         }
+        self.check_integrity(true)?;
         let vault = self
             .vault
             .as_mut()
@@ -225,6 +250,7 @@ impl Store {
     }
 
     pub fn disable_master_password(&mut self, current_password: &str) -> Result<(), String> {
+        self.check_integrity(true)?;
         let vault = self
             .vault
             .as_mut()
@@ -325,6 +351,7 @@ impl Store {
         field: &str,
         value: &str,
     ) -> Result<(), String> {
+        self.check_integrity(false)?;
         let vault = self.vault_mut()?;
         vault
             .set_secret(owner_kind, owner_id, field, value)
@@ -336,12 +363,12 @@ impl Store {
         owner_kind: &str,
         owner_id: &str,
         field: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        self.check_integrity(false)?;
         let vault = self.vault()?;
-        Ok(vault
+        vault
             .get_secret(owner_kind, owner_id, field)
-            .map_err(vault_err)?
-            .map(|value| value.to_string()))
+            .map_err(vault_err)
     }
 
     pub fn has_secret(
@@ -589,6 +616,7 @@ fn vault_err(err: VaultError) -> String {
         VaultError::KeychainWrapInvalid => "系统钥匙串中的解锁密钥无效，请使用主密码解锁。".into(),
         VaultError::Keychain(msg) => format!("系统钥匙串操作失败：{msg}"),
         VaultError::DecryptionFailed => "秘密数据解密失败（可能已损坏）。".into(),
+        VaultError::SecureMemory(msg) => format!("安全内存操作失败：{msg}"),
         VaultError::UnsupportedKeyVersion(v) => format!("不支持的秘密版本：{v}"),
         VaultError::InvalidSecretEncoding => "秘密数据编码无效。".into(),
         VaultError::DisableWithoutKeychain => {
@@ -945,7 +973,8 @@ mod tests {
             store
                 .get_secret("host", &host.id, "password")
                 .unwrap()
-                .as_deref(),
+                .as_deref()
+                .map(String::as_str),
             Some("s3cret")
         );
 

@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lilac_mem::DynamicSecret;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -47,7 +48,7 @@ pub struct Vault {
     key_store: Arc<dyn KeyStore>,
     data_dir: Option<PathBuf>,
     vault_id: String,
-    dek: Option<Zeroizing<[u8; KEY_LEN]>>,
+    dek: Option<DynamicSecret>,
 }
 
 impl fmt::Debug for Vault {
@@ -134,7 +135,7 @@ impl Vault {
                 return Err(VaultError::UnprotectedVaultData);
             }
             let dek = random_key();
-            vault.dek = Some(dek.clone());
+            vault.install_dek(dek.clone())?;
             if vault.key_store.available()
                 && let Err(err) = vault.create_keychain_wrap_for_dek(&dek)
             {
@@ -215,7 +216,7 @@ impl Vault {
         let aad = password_wrap_aad(&self.vault_id, meta.version);
         let dek =
             unwrap_dek(&kek, wrapped, aad.as_bytes()).map_err(|_| VaultError::InvalidPassword)?;
-        self.dek = Some(dek);
+        self.install_dek(dek)?;
         Ok(())
     }
 
@@ -242,7 +243,7 @@ impl Vault {
                 let aad = keychain_wrap_aad(&self.vault_id, meta.version);
                 let dek = unwrap_dek(&kek, wrapped, aad.as_bytes())
                     .map_err(|_| VaultError::KeychainWrapInvalid)?;
-                self.dek = Some(dek);
+                self.install_dek(dek)?;
                 Ok(())
             }
             (None, None) => {
@@ -264,7 +265,7 @@ impl Vault {
     /// key store is available and no keychain wrap exists yet, one is created
     /// as well (best effort).
     pub fn enable_master_password(&mut self, password: &str) -> VaultResult<()> {
-        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?.clone();
+        let dek = self.require_dek()?;
         if password.is_empty() {
             return Err(VaultError::EmptyPassword);
         }
@@ -353,7 +354,7 @@ impl Vault {
                 now_unix()
             ],
         )?;
-        self.dek = Some(dek);
+        self.install_dek(dek)?;
         Ok(())
     }
 
@@ -423,7 +424,7 @@ impl Vault {
              WHERE id = 1",
             params![now_unix()],
         )?;
-        self.dek = Some(dek);
+        self.install_dek(dek)?;
         Ok(())
     }
 
@@ -432,9 +433,27 @@ impl Vault {
         self.dek = None;
     }
 
+    /// Install a DEK into encrypted, guard-paged, rotating secret memory.
+    fn install_dek(&mut self, dek: Zeroizing<[u8; KEY_LEN]>) -> VaultResult<()> {
+        let secret = DynamicSecret::new(dek.as_ref())
+            .map_err(|err| VaultError::SecureMemory(err.to_string()))?;
+        self.dek = Some(secret);
+        Ok(())
+    }
+
     /// Copy current DEK into a zeroizing local (errors when locked).
     fn require_dek(&self) -> VaultResult<Zeroizing<[u8; KEY_LEN]>> {
-        self.dek.as_ref().cloned().ok_or(VaultError::Locked)
+        let secret = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let result = secret.with_bytes(|bytes| {
+            let key: [u8; KEY_LEN] = bytes
+                .try_into()
+                .map_err(|_| VaultError::Crypto("protected key length mismatch"))?;
+            Ok::<_, VaultError>(Zeroizing::new(key))
+        });
+        match result {
+            Ok(inner) => inner,
+            Err(err) => Err(VaultError::SecureMemory(err.to_string())),
+        }
     }
 
     /// Create and persist a keychain wrap for `dek` when none exists yet.
@@ -474,7 +493,7 @@ impl Vault {
     }
 
     fn ensure_keychain_wrap(&mut self) -> VaultResult<()> {
-        let dek = self.dek.as_ref().cloned().ok_or(VaultError::Locked)?;
+        let dek = self.require_dek()?;
         self.create_keychain_wrap_for_dek(&dek)
     }
 
@@ -954,9 +973,9 @@ impl Vault {
         field: &str,
         value: &str,
     ) -> VaultResult<()> {
-        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let dek = self.require_dek()?;
         validate_secret_key(owner_kind, owner_id, field)?;
-        let (nonce, ciphertext) = encrypt_secret(dek, owner_kind, owner_id, field, value)?;
+        let (nonce, ciphertext) = encrypt_secret(&dek, owner_kind, owner_id, field, value)?;
         upsert_secret_raw(
             &self.conn,
             owner_kind,
@@ -976,7 +995,7 @@ impl Vault {
         owner_id: &str,
         field: &str,
     ) -> VaultResult<Option<Zeroizing<String>>> {
-        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let dek = self.require_dek()?;
         validate_secret_key(owner_kind, owner_id, field)?;
         let row = self
             .conn
@@ -999,7 +1018,7 @@ impl Vault {
                 if key_version != CURRENT_KEY_VERSION {
                     return Err(VaultError::UnsupportedKeyVersion(key_version));
                 }
-                let value = decrypt_secret(dek, owner_kind, owner_id, field, &nonce, &ciphertext)?;
+                let value = decrypt_secret(&dek, owner_kind, owner_id, field, &nonce, &ciphertext)?;
                 Ok(Some(value))
             }
         }

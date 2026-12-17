@@ -7,9 +7,11 @@ use gpui_kit::*;
 use lilac::{app::LilacApp, assets::LilacAssets, runtime};
 
 fn main() {
+    let hardening = lilac_mem::harden_process();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
+    tracing::debug!(?hardening, "user-mode process hardening applied");
     runtime::init();
     let app = gpui_kit::application().with_assets(LilacAssets);
     app.run(move |cx| {
