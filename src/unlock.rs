@@ -52,6 +52,16 @@ impl LilacApp {
             )
         } else if needs_setup {
             (U::SETUP_TITLE, U::SETUP_SUBTITLE, IconName::ShieldCheck)
+        } else if locked && !has_master {
+            (
+                U::TITLE,
+                if keychain {
+                    "此保险库尚未设置主密码，请使用系统钥匙串解锁。"
+                } else {
+                    "此保险库尚未设置主密码，且当前系统钥匙串不可用。"
+                },
+                IconName::LockKeyhole,
+            )
         } else {
             (U::TITLE, U::SUBTITLE, IconName::LockKeyhole)
         };
@@ -225,6 +235,70 @@ impl LilacApp {
                                 .text_size(px(11.5))
                                 .text_color(theme.muted_foreground)
                                 .child("首次使用需要设置主密码：Lilac 用 Argon2id 派生密钥并以 XChaCha20-Poly1305 逐字段加密保存你的密码与私钥。忘记主密码将无法恢复保险库中的秘密。"),
+                        ),
+                );
+        } else if locked && !has_master {
+            card = card
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_3()
+                        .when_some(error.clone(), |s, err| s.child(error_banner(err, cx)))
+                        .when(keychain, |s| {
+                            s.child(
+                                Button::new("unlock-keychain")
+                                    .primary()
+                                    .icon(IconName::KeyRound)
+                                    .label(U::KEYCHAIN)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.unlock_with_keychain(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(!keychain, |s| {
+                            s.child(
+                                div()
+                                    .h_flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .w_full()
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(9.))
+                                    .bg(theme.danger.opacity(0.1))
+                                    .border_1()
+                                    .border_color(theme.danger.opacity(0.3))
+                                    .text_size(px(12.))
+                                    .text_color(theme.danger)
+                                    .child(icon(IconName::CircleAlert, 14., theme.danger))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .child("没有可用的解锁方式：请恢复系统钥匙串后重试，或从备份恢复保险库。"),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_start()
+                        .gap_2()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .bg(theme.warning.opacity(0.09))
+                        .child(icon(IconName::ShieldAlert, 14., theme.warning))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child("解锁后点击「锁定保险库」即可设置主密码并锁定。"),
                         ),
                 );
         } else if locked {

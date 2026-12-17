@@ -306,8 +306,9 @@ impl LilacApp {
             })
             .when(!locked, |s| {
                 s.child(
-                    icon_button("titlebar-lock", IconName::Lock, 15., cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.lock_vault(window, cx))),
+                    icon_button("titlebar-lock", IconName::Lock, 15., cx).on_click(
+                        cx.listener(|this, _, window, cx| this.request_lock_vault(window, cx)),
+                    ),
                 )
             })
             .into_any_element()
@@ -447,7 +448,7 @@ impl LilacApp {
                     let input = this.unlock_password.clone();
                     this.focus_entity_input(&input, window, cx);
                 } else {
-                    this.lock_vault(window, cx);
+                    this.request_lock_vault(window, cx);
                 }
             }));
 
@@ -2548,9 +2549,9 @@ impl LilacApp {
                             .outline()
                             .icon(IconName::Lock)
                             .label(U::LOCK_NOW)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.lock_vault(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_lock_vault(window, cx)
+                            })),
                     )
                     .when(vault_info.mock, |s| {
                         s.child(pill(
@@ -2830,7 +2831,7 @@ impl LilacApp {
                             let input = this.unlock_password.clone();
                             this.focus_entity_input(&input, window, cx);
                         } else {
-                            this.lock_vault(window, cx);
+                            this.request_lock_vault(window, cx);
                         }
                     })),
             )

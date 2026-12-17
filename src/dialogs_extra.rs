@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 // ------------------------------------------------------------------ 主机密钥确认
 
@@ -81,7 +82,15 @@ pub struct PasswordPromptDialog {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MasterMode {
     Enable,
+    /// 用户主动锁定但尚未设置主密码：先设置主密码，成功后立即锁定。
+    EnableAndLock,
     Disable,
+}
+
+impl MasterMode {
+    pub(crate) fn enables(self) -> bool {
+        matches!(self, MasterMode::Enable | MasterMode::EnableAndLock)
+    }
 }
 
 pub struct MasterPasswordForm {
@@ -773,7 +782,8 @@ impl LilacApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let enable = d.mode == MasterMode::Enable;
+        let enable = d.mode.enables();
+        let lock_after = d.mode == MasterMode::EnableAndLock;
         let body = div()
             .v_flex()
             .gap_3()
@@ -796,9 +806,14 @@ impl LilacApp {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_size(px(12.5))
                             .text_color(theme.muted_foreground)
-                            .child(if enable {
+                            .child(if lock_after {
+                                "尚未设置主密码。锁定保险库前需先设置主密码，设置后将立即锁定并关闭会话。"
+                            } else if enable {
                                 U::SETUP_SUBTITLE
                             } else {
                                 U::DISABLE_SUBTITLE
@@ -870,26 +885,34 @@ impl LilacApp {
                 Button::new("master-submit")
                     .small()
                     .primary()
-                    .label(if enable {
+                    .label(if lock_after {
+                        "启用并锁定"
+                    } else if enable {
                         U::SETUP_SAVE
                     } else {
                         U::DISABLE_CONFIRM
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_master_password(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.submit_master_password(window, cx)),
+                    ),
             )
             .into_any_element();
 
         modal_frame(
             cx,
             440.,
-            if enable {
+            if lock_after {
+                "设置主密码并锁定"
+            } else if enable {
                 U::SETUP_TITLE
             } else {
                 U::DISABLE_TITLE
             }
             .to_string(),
             Some(
-                if enable {
+                if lock_after {
+                    "设置主密码后将立即锁定保险库并清除内存中的秘密。"
+                } else if enable {
                     "设置后，启动或锁定后需要输入主密码（或使用系统钥匙串）解锁。"
                 } else {
                     "关闭后，启动时将自动解锁保险库。"
@@ -902,16 +925,16 @@ impl LilacApp {
         )
     }
 
-    pub fn submit_master_password(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_master_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(DialogState::MasterPassword(d)) = self.dialog.as_ref() else {
             return;
         };
         let mode = d.mode;
-        let pw1 = d.pw1.read(cx).value().to_string();
-        let pw2 = d.pw2.read(cx).value().to_string();
+        let pw1 = Zeroizing::new(d.pw1.read(cx).value().to_string());
+        let pw2 = Zeroizing::new(d.pw2.read(cx).value().to_string());
 
         let result: Result<(), String> = match mode {
-            MasterMode::Enable => {
+            MasterMode::Enable | MasterMode::EnableAndLock => {
                 if pw1.chars().count() < 8 {
                     Err(U::ERR_SHORT.into())
                 } else if pw1 != pw2 {
@@ -919,12 +942,14 @@ impl LilacApp {
                 } else {
                     match self.store.enable_master_password(&pw1) {
                         Ok(()) => {
-                            self.add_toast(
-                                crate::toast::ToastKind::Success,
-                                "主密码已启用",
-                                "下次启动或锁定后需要使用主密码（或系统钥匙串）解锁。",
-                                cx,
-                            );
+                            if mode == MasterMode::Enable {
+                                self.add_toast(
+                                    crate::toast::ToastKind::Success,
+                                    "主密码已启用",
+                                    "下次启动或锁定后需要使用主密码（或系统钥匙串）解锁。",
+                                    cx,
+                                );
+                            }
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -953,8 +978,14 @@ impl LilacApp {
         match result {
             Ok(()) => {
                 self.dialog = None;
-                self.refresh_vault_info(cx);
-                cx.notify();
+                if mode == MasterMode::EnableAndLock {
+                    self.refresh_vault_info(cx);
+                    // 主密码已设置成功；立即执行真正的锁定（关闭会话并清除秘密）。
+                    self.lock_vault(window, cx);
+                } else {
+                    self.refresh_vault_info(cx);
+                    cx.notify();
+                }
             }
             Err(err) => {
                 if let Some(DialogState::MasterPassword(d)) = self.dialog.as_mut() {

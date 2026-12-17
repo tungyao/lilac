@@ -312,7 +312,10 @@ impl LilacApp {
 
         let root_focus = app.focus_handle.clone();
         window.focus(&root_focus, cx);
-        if app.store.init_error().is_none() && (app.store.is_locked() || app.store.needs_setup()) {
+        if app.store.init_error().is_none()
+            && (app.store.needs_setup()
+                || (app.store.is_locked() && app.store.has_master_password()))
+        {
             let input = app.unlock_password.clone();
             app.focus_entity_input(&input, window, cx);
         }
@@ -687,6 +690,20 @@ impl LilacApp {
         }
     }
 
+    /// 用户主动锁定保险库。若尚未设置主密码，先要求设置主密码并锁定，
+    /// 避免锁到一个没有可用密码的解锁界面。完整性失败等强制锁定直接调用
+    /// [`Self::lock_vault`]。
+    pub fn request_lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_locked() {
+            return;
+        }
+        if !self.store.has_master_password() {
+            self.open_master_password_dialog(MasterMode::EnableAndLock, window, cx);
+            return;
+        }
+        self.lock_vault(window, cx);
+    }
+
     pub fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.is_locked() {
             return;
@@ -945,7 +962,7 @@ impl LilacApp {
         let pw1 = new_masked_input_app(
             window,
             cx,
-            if mode == MasterMode::Enable {
+            if mode.enables() {
                 unlock_strings::SETUP_PASSWORD
             } else {
                 "当前主密码"
@@ -2544,6 +2561,13 @@ impl LilacApp {
                 if self.store.init_error().is_some() {
                     return;
                 }
+                if !self.store.has_master_password() {
+                    if self.vault_info.keychain_available {
+                        cx.stop_propagation();
+                        self.unlock_with_keychain(window, cx);
+                    }
+                    return;
+                }
                 let focused = self.input_is_focused(&self.unlock_password.clone(), window, cx);
                 if focused || window.focused(cx).is_none() {
                     cx.stop_propagation();
@@ -2604,7 +2628,7 @@ impl LilacApp {
                     };
                     if focused {
                         cx.stop_propagation();
-                        self.submit_master_password(cx);
+                        self.submit_master_password(window, cx);
                         return;
                     }
                 }
@@ -2694,7 +2718,7 @@ impl LilacApp {
             }
             "l" if shift => {
                 cx.stop_propagation();
-                self.lock_vault(window, cx);
+                self.request_lock_vault(window, cx);
             }
             "w" if shift => {
                 cx.stop_propagation();
