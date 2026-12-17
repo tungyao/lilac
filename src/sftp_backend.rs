@@ -82,7 +82,9 @@ pub struct ChecksumTarget {
 pub enum ChecksumMethod {
     /// 在远端服务器上直接计算，仅回传摘要。
     Remote,
-    /// 远端缺少可用工具，回退为 SFTP 流式读取（会消耗带宽）。
+    /// 远端缺少系统校验工具，已上传并调用内置 `~/.local/bin/lilac-sum` 助手。
+    RemoteHelper,
+    /// 远端缺少可用工具且无法上传助手，回退为 SFTP 流式读取（会消耗带宽）。
     SftpStream,
 }
 
@@ -657,23 +659,36 @@ async fn prepare_download_backup(
 
 // ------------------------------------------------------------------ 校验值：远端命令优先
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const REMOTE_HELPER_VERSION: &str = concat!("lilac-sum ", env!("CARGO_PKG_VERSION"));
+
+/// Embedded static helpers uploaded to remotes that have no system checksum tools.
+const HELPER_LINUX_X86_64: &[u8] = include_bytes!("../packaging/remote/lilac-sum-linux-x86_64");
+const HELPER_LINUX_AARCH64: &[u8] = include_bytes!("../packaging/remote/lilac-sum-linux-aarch64");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PosixHashTool {
     Gnu(&'static str),
     Shasum(&'static str),
     BsdMd5,
+    /// 上传到远端 `~/.local/bin/lilac-sum` 的内置校验助手。
+    Uploaded(String),
 }
 
 impl PosixHashTool {
-    fn single_file_command(self, quoted_path: &str) -> String {
+    fn single_file_command(&self, quoted_path: &str, algorithm: ChecksumAlgorithm) -> String {
         match self {
             PosixHashTool::Gnu(tool) => format!("{tool} -- {quoted_path}"),
             PosixHashTool::Shasum(flag) => format!("shasum -a {flag} -- {quoted_path}"),
             PosixHashTool::BsdMd5 => format!("md5 -r {quoted_path}"),
+            PosixHashTool::Uploaded(path) => format!(
+                "{} --algo {} -- {quoted_path}",
+                shell_quote(path),
+                algorithm_key(algorithm)
+            ),
         }
     }
 
-    fn dir_command(self, quoted_dir: &str) -> String {
+    fn dir_command(&self, quoted_dir: &str, algorithm: ChecksumAlgorithm) -> String {
         match self {
             PosixHashTool::Gnu(tool) => {
                 format!("find {quoted_dir} -type f -exec {tool} -- {{}} +")
@@ -684,8 +699,133 @@ impl PosixHashTool {
             PosixHashTool::BsdMd5 => {
                 format!("find {quoted_dir} -type f -exec md5 -r {{}} +")
             }
+            PosixHashTool::Uploaded(path) => format!(
+                "{} --algo {} -- {quoted_dir}",
+                shell_quote(path),
+                algorithm_key(algorithm)
+            ),
         }
     }
+}
+
+fn algorithm_key(algorithm: ChecksumAlgorithm) -> &'static str {
+    match algorithm {
+        ChecksumAlgorithm::Md5 => "md5",
+        ChecksumAlgorithm::Sha1 => "sha1",
+        ChecksumAlgorithm::Sha256 => "sha256",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteHelperPlatform {
+    LinuxX8664,
+    LinuxAarch64,
+}
+
+impl RemoteHelperPlatform {
+    fn binary(self) -> &'static [u8] {
+        match self {
+            RemoteHelperPlatform::LinuxX8664 => HELPER_LINUX_X86_64,
+            RemoteHelperPlatform::LinuxAarch64 => HELPER_LINUX_AARCH64,
+        }
+    }
+}
+
+fn parse_remote_platform(stdout: &str) -> Option<RemoteHelperPlatform> {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let os = lines.next()?.to_ascii_lowercase();
+    let arch = lines.next()?.to_ascii_lowercase();
+    match (os.as_str(), arch.as_str()) {
+        ("linux", "x86_64" | "amd64") => Some(RemoteHelperPlatform::LinuxX8664),
+        ("linux", "aarch64" | "arm64") => Some(RemoteHelperPlatform::LinuxAarch64),
+        _ => None,
+    }
+}
+
+async fn detect_remote_platform(conn: &Connection) -> Option<RemoteHelperPlatform> {
+    let output = conn
+        .execute("uname -s 2>/dev/null; uname -m 2>/dev/null")
+        .await
+        .ok()?;
+    parse_remote_platform(&String::from_utf8_lossy(&output.stdout))
+}
+
+async fn ensure_remote_helper(
+    conn: &Connection,
+    client: &Arc<SftpClient>,
+    platform: RemoteHelperPlatform,
+) -> Option<String> {
+    let home = client
+        .realpath(".")
+        .await
+        .unwrap_or_else(|_| "/".to_string());
+    let home = home.trim().trim_end_matches('/');
+    let remote_path = if home.is_empty() {
+        "/.local/bin/lilac-sum".to_string()
+    } else {
+        format!("{home}/.local/bin/lilac-sum")
+    };
+    let quoted = shell_quote(&remote_path);
+
+    // Reuse an already-uploaded helper when its version matches.
+    let check = format!("if [ -x {quoted} ]; then {quoted} --version; fi");
+    let existing = conn
+        .execute(&check)
+        .await
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if existing
+        .lines()
+        .any(|line| line.trim() == REMOTE_HELPER_VERSION)
+    {
+        return Some(remote_path);
+    }
+
+    // Upload to a unique temporary name, then atomically move into place.
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let temp_remote = format!("{remote_path}.tmp-{suffix}");
+    let temp_local = std::env::temp_dir().join(format!("lilac-sum-upload-{suffix}"));
+    if tokio::fs::write(&temp_local, platform.binary())
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let upload_result = client
+        .upload_file_from(&temp_local, &temp_remote, Some(0o700))
+        .await;
+    let _ = tokio::fs::remove_file(&temp_local).await;
+    if upload_result.is_err() {
+        let _ = conn
+            .execute(&format!("rm -f {}", shell_quote(&temp_remote)))
+            .await;
+        return None;
+    }
+    let temp_quoted = shell_quote(&temp_remote);
+    let finalize = format!("chmod 700 {temp_quoted} && mv -f {temp_quoted} {quoted}");
+    // Some SSH servers do not report exit-status consistently; always verify
+    // the helper by executing `--version` at its final path instead.
+    let _ = conn.execute(&finalize).await;
+    // A freshly uploaded executable can briefly fail with ETXTBSY on some
+    // filesystems; retry verification a few times.
+    for attempt in 0..5 {
+        if let Ok(verify) = conn.execute(&format!("{quoted} --version")).await
+            && String::from_utf8_lossy(&verify.stdout)
+                .lines()
+                .any(|line| line.trim() == REMOTE_HELPER_VERSION)
+        {
+            return Some(remote_path);
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let _ = conn.execute(&format!("rm -f {temp_quoted}")).await;
+    None
 }
 
 #[derive(Clone, Default)]
@@ -839,7 +979,11 @@ fn posix_probe_command() -> &'static str {
     "for c in md5sum sha1sum sha256sum shasum md5; do command -v \"$c\" >/dev/null 2>&1 && printf '%s\\n' \"$c\"; done"
 }
 
-fn build_posix_checksum_command(targets: &[ChecksumTarget], tool: PosixHashTool) -> String {
+fn build_posix_checksum_command(
+    targets: &[ChecksumTarget],
+    tool: &PosixHashTool,
+    algorithm: ChecksumAlgorithm,
+) -> String {
     let mut script = String::from("set +e\n");
     for (index, target) in targets.iter().enumerate() {
         let quoted = shell_quote(&target.path);
@@ -847,12 +991,12 @@ fn build_posix_checksum_command(targets: &[ChecksumTarget], tool: PosixHashTool)
         if target.is_dir {
             script.push_str(&format!(
                 "if [ -d {quoted} ]; then {} || printf '__LILAC_ERROR__:{index}:哈希命令执行失败或目录不可读\\n'; else printf '__LILAC_ERROR__:{index}:目录不存在或不是目录\\n'; fi\n",
-                tool.dir_command(&quoted)
+                tool.dir_command(&quoted, algorithm)
             ));
         } else {
             script.push_str(&format!(
                 "if [ -f {quoted} ]; then {} || printf '__LILAC_ERROR__:{index}:哈希命令执行失败或文件不可读\\n'; else printf '__LILAC_ERROR__:{index}:文件不存在或不是普通文件\\n'; fi\n",
-                tool.single_file_command(&quoted)
+                tool.single_file_command(&quoted, algorithm)
             ));
         }
         script.push_str(&format!("printf '__LILAC_END__:{index}\\n'\n"));
@@ -1033,17 +1177,53 @@ async fn probe_powershell_hash(conn: &Connection) -> bool {
 
 async fn try_remote_checksum(
     conn: &Connection,
+    client: &Arc<SftpClient>,
     targets: &[ChecksumTarget],
     algorithm: ChecksumAlgorithm,
-) -> Option<Vec<ChecksumFileResult>> {
+) -> Option<(ChecksumMethod, Vec<ChecksumFileResult>)> {
     if let Some(tool) = probe_posix_hash_tool(conn, algorithm).await {
-        let command = build_posix_checksum_command(targets, tool);
+        let command = build_posix_checksum_command(targets, &tool, algorithm);
         let output = conn.execute(&command).await.ok()?;
         let (parsed, saw_marker) = parse_target_hash_output(&output.stdout, targets, algorithm);
         if !saw_marker {
             return None;
         }
-        return Some(build_checksum_results(targets, &parsed, false));
+        return Some((
+            ChecksumMethod::Remote,
+            build_checksum_results(targets, &parsed, false),
+        ));
+    }
+    // No system hash tool on a POSIX-like remote: upload/use embedded helper.
+    if let Some(platform) = detect_remote_platform(conn).await {
+        let helper_path = ensure_remote_helper(conn, client, platform).await?;
+        let tool = PosixHashTool::Uploaded(helper_path);
+        let command = build_posix_checksum_command(targets, &tool, algorithm);
+        for attempt in 0..3 {
+            let output = conn.execute(&command).await.ok()?;
+            let (parsed, saw_marker) = parse_target_hash_output(&output.stdout, targets, algorithm);
+            if !saw_marker {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    continue;
+                }
+                return None;
+            }
+            let transient = parsed.iter().any(|entry| {
+                entry
+                    .error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("哈希命令执行失败"))
+            });
+            if transient && attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                continue;
+            }
+            return Some((
+                ChecksumMethod::RemoteHelper,
+                build_checksum_results(targets, &parsed, false),
+            ));
+        }
+        return None;
     }
     if probe_powershell_hash(conn).await {
         let script = build_powershell_checksum_script(targets, algorithm);
@@ -1052,7 +1232,10 @@ async fn try_remote_checksum(
         if !saw_marker {
             return None;
         }
-        return Some(build_checksum_results(targets, &parsed, true));
+        return Some((
+            ChecksumMethod::Remote,
+            build_checksum_results(targets, &parsed, true),
+        ));
     }
     None
 }
@@ -1188,9 +1371,10 @@ async fn checksum_remote_or_fallback(
     algorithm: ChecksumAlgorithm,
 ) -> (ChecksumMethod, Vec<ChecksumFileResult>) {
     if let Some(conn) = conn
-        && let Some(results) = try_remote_checksum(conn, &targets, algorithm).await
+        && let Some((method, results)) =
+            try_remote_checksum(conn, client, &targets, algorithm).await
     {
-        return (ChecksumMethod::Remote, results);
+        return (method, results);
     }
     let results = sftp_stream_checksum(client, targets, algorithm).await;
     (ChecksumMethod::SftpStream, results)
@@ -1714,7 +1898,11 @@ mod tests {
                 is_dir: false,
             },
         ];
-        let command = build_posix_checksum_command(&targets, PosixHashTool::Gnu("sha256sum"));
+        let command = build_posix_checksum_command(
+            &targets,
+            &PosixHashTool::Gnu("sha256sum"),
+            ChecksumAlgorithm::Sha256,
+        );
         assert!(command.contains("find '/tmp/my docs' -type f -exec sha256sum -- {} +"));
         assert!(command.contains("sha256sum -- '/tmp/a'\\''b.txt'"));
         let ps = build_powershell_checksum_script(&targets, ChecksumAlgorithm::Sha256);
@@ -1731,6 +1919,29 @@ mod tests {
         );
         assert!(win_ps.contains("Get-ChildItem -LiteralPath 'C:\\Users\\Test User\\docs'"));
         assert!(win_ps.contains("Algorithm SHA1"));
+
+        // Embedded helper bytes and platform detection.
+        assert!(!HELPER_LINUX_X86_64.is_empty());
+        assert!(!HELPER_LINUX_AARCH64.is_empty());
+        assert_eq!(
+            parse_remote_platform("Linux\nx86_64\n"),
+            Some(RemoteHelperPlatform::LinuxX8664)
+        );
+        assert_eq!(
+            parse_remote_platform("Linux\naarch64\n"),
+            Some(RemoteHelperPlatform::LinuxAarch64)
+        );
+        assert_eq!(parse_remote_platform("Darwin\narm64\n"), None);
+        let helper_tool = PosixHashTool::Uploaded("/home/u/.local/bin/lilac-sum".into());
+        let helper_cmd =
+            build_posix_checksum_command(&targets, &helper_tool, ChecksumAlgorithm::Sha1);
+        assert!(
+            helper_cmd.contains("'/home/u/.local/bin/lilac-sum' --algo sha1 -- '/tmp/my docs'")
+        );
+        assert!(
+            helper_cmd.contains("'/home/u/.local/bin/lilac-sum' --algo sha1 -- '/tmp/a'\\''b.txt'")
+        );
+        assert!(REMOTE_HELPER_VERSION.starts_with("lilac-sum "));
 
         // Marker parsing maps folder files with their relative display names.
         let stdout = b"__LILAC_BEGIN__:0\n\

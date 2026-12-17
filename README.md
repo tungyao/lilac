@@ -28,7 +28,7 @@
 **SFTP（`russh-sftp 4.0.0`）**
 - WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。
 - **多选 / 全选**：单击单选、Ctrl/Cmd+单击切换、Shift+单击连选；面板顶部「全选」按钮与 `Ctrl+A`，底部显示已选数量与文件总大小；上传 / 下载 / 批量删除均对所选全部项目生效。
-- **右键菜单**：文件行右键可选择上传 / 下载、计算 **MD5 / SHA-1 / SHA-256** 校验值、重命名、删除、复制路径；空白处右键可刷新、新建文件夹、全选。校验值优先在**远端服务器直接计算**（`sha256sum` / `sha1sum` / `md5sum`，兼容 macOS `shasum` / `md5` 与 Windows PowerShell `Get-FileHash`），只回传摘要、不传输文件内容；支持**文件夹递归计算**，结果窗口显示每个文件摘要与「目录汇总校验值」，可逐项或全部复制；本地文件后台流式计算；仅当远端缺少可用工具时才回退 SFTP 流式读取并在结果窗口明确标注。
+- **右键菜单**：文件行右键可选择上传 / 下载、计算 **MD5 / SHA-1 / SHA-256** 校验值、重命名、删除、复制路径；空白处右键可刷新、新建文件夹、全选。校验值优先在**远端服务器直接计算**（`sha256sum` / `sha1sum` / `md5sum`，兼容 macOS `shasum` / `md5` 与 Windows PowerShell `Get-FileHash`），只回传摘要、不传输文件内容；支持**文件夹递归计算**，结果窗口显示每个文件摘要与「目录汇总校验值」，可逐项或全部复制；本地文件后台流式计算。若远端缺少系统校验工具，自动上传内置的跨平台静态助手 `lilac-sum` 到远端 `~/.local/bin/lilac-sum`（按版本复用，仅首次上传；内置 Linux x86_64 / aarch64 静态可执行文件），随后直接调用助手计算；仅当远端平台不支持或上传/执行失败时才回退 SFTP 流式读取，并在结果窗口明确标注。
 - **拖拽传输**：本地文件/文件夹行拖到远端面板或远端目录行即上传，远端文件/文件夹行拖到本地面板或本地目录行即下载（支持多选与目录递归，高亮目标面板并显示拖拽预览）；从系统文件管理器拖入 SFTP 标签页即上传到当前远端目录。
 - **同步浏览**：顶部开关；在任一侧进入子目录、返回上级、点击面包屑或输入路径时，另一侧自动跟随相同的相对路径（本地不存在的目标会保持原地）。
 - **传输备份**：顶部开关（默认开启）；上传 / 下载前自动把**将被覆盖的目标端文件**备份到本地 `<data_dir>/sync-records/records/<id>/`（上传备份远端旧文件、下载备份本地旧文件），并写入同步记录索引；开启备份时覆盖写入，关闭时保持“目标存在则跳过”策略。
@@ -83,6 +83,7 @@ cargo run            # 或 scripts/build-linux.sh
 
 - 数据目录：默认平台应用数据目录下的 `lilac`（Windows `%APPDATA%\lilac`，Linux `~/.local/share/lilac`）；可用 `LILAC_DATA_DIR=/path` 覆盖（便携模式）。
 - Linux 需要 Vulkan（无 GPU 可用 Mesa lavapipe）；无显示器开发可用 `Xvfb :99 -screen 0 1440x900x24` + `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`。
+- `lilac-sum` 助手实测（限制 PATH 的独立 sshd，远端无 `sha256sum` / `sha1sum` / `md5sum` / `shasum` / `md5`）：首次对远端 `testdir` 计算 SHA-256 时自动通过 SFTP 上传静态 x86_64 助手到 `/home/lilac/.local/bin/lilac-sum`（488,224 字节，`lilac-sum 0.1.0`），直接得到与 `sha256sum` 一致的子文件摘要和目录汇总 `588b1066...`，结果窗口标注「已上传并调用 ~/.local/bin/lilac-sum 助手直接计算（仅传回摘要）」；没有 SFTP 读取文件内容。
 - 本地联调 sshd 脚本：`dev/local_sshd.sh`（`127.0.0.1:2222`，用户 `lilac`，密码 `lilac-test-pass`，密钥在 `/tmp/opencode/sshd/`）。
 
 ## 工作区结构
@@ -97,15 +98,17 @@ crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、
 crates/lilac-import/          PuTTY / WinSCP / OpenSSH / PPK 导入（16 测试）
 crates/lilac-mem/             用户态动态秘密内存：guard page、锁页、加密分片与自动轮转（13 测试）
 crates/lilac-integrity/       用户态完整性校验：调试器、代码段哈希（PE 重定位感知）、RWX 扫描与门禁（8 测试）
+crates/lilac-sum/             内置跨平台校验助手：MD5/SHA-1/SHA-256，文件与目录递归（1 测试）
 docs/                         调研、架构契约、安全文档、各模块 notes、Windows 构建文档、截图
+packaging/remote/             lilac-sum 静态助手（Linux x86_64 / aarch64）内嵌二进制
 packaging/ scripts/ .github/ 图标、Windows 清单与 shader、构建脚本、CI
 dev/                          本地 sshd 联调脚本
 ```
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型、同步记录与 SFTP 校验命令解析 12、`lilac-mem` 13、`lilac-integrity` 8，共 **192 项单元/集成测试 + 2 项文档测试通过**。
-- 构建产物：Windows `dist/lilac.exe` 31,653,376 字节（30.19 MiB，便携 zip 13,261,032 字节 / 12.65 MiB，SHA-256 `7d52ce17cccfc11403750f960c8d1e60f84075cacf4c7dafea6da80cf6fbed54`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型、同步记录与 SFTP 校验命令解析 12、`lilac-sum` 校验助手 1、`lilac-mem` 13、`lilac-integrity` 8，共 **193 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 32,601,600 字节（31.09 MiB，便携 zip 13,749,210 字节 / 13.11 MiB，SHA-256 `548947c9463939259cdc587ecb5b36cfcea9f5e4f0821292b605c10d29e9f192`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。

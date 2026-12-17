@@ -3905,6 +3905,11 @@ impl SftpView {
                         theme.success,
                         IconName::Server,
                     )),
+                    Some(ChecksumMethod::RemoteHelper) => Some((
+                        "计算方式：远端缺少系统校验工具，已上传并调用 ~/.local/bin/lilac-sum 助手直接计算（仅传回摘要）".to_string(),
+                        theme.success,
+                        IconName::Server,
+                    )),
                     Some(ChecksumMethod::SftpStream) => Some((
                         "计算方式：远端缺少可用校验工具，已回退 SFTP 流式读取（会消耗带宽）"
                             .to_string(),

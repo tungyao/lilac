@@ -16,6 +16,7 @@ members = [
     "crates/lilac-terminal-view",
     "crates/lilac-mem",
     "crates/lilac-integrity",
+    "crates/lilac-sum",
 ]
 resolver = "3"
 

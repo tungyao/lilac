@@ -1,0 +1,11 @@
+[package]
+name = "lilac-sum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiny cross-platform checksum helper (MD5/SHA-1/SHA-256, files and directories) uploaded to remotes when absent."
+
+[dependencies]
+md-5 = "0.11"
+sha1 = { workspace = true }
+sha2 = "0.11"
