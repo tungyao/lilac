@@ -94,6 +94,101 @@ impl FileRow {
     }
 }
 
+/// 面板列排序的列与方向（点击列头切换；文件夹始终排在文件之前）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Type,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortDirection {
+    #[default]
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PaneSort {
+    column: SortColumn,
+    direction: SortDirection,
+}
+
+/// 点击列头后的新排序：同一列切换方向，换列则以升序开始。
+fn resolve_sort_click(current: PaneSort, clicked: SortColumn) -> PaneSort {
+    if current.column == clicked {
+        PaneSort {
+            column: clicked,
+            direction: match current.direction {
+                SortDirection::Asc => SortDirection::Desc,
+                SortDirection::Desc => SortDirection::Asc,
+            },
+        }
+    } else {
+        PaneSort {
+            column: clicked,
+            direction: SortDirection::Asc,
+        }
+    }
+}
+
+fn file_row_extension(row: &FileRow) -> String {
+    let name = row.name.trim();
+    match name.rfind('.') {
+        // 以点开头的隐藏文件（如 `.bashrc`）没有扩展名。
+        Some(0) | None => String::new(),
+        Some(idx) => name[idx + 1..].to_lowercase(),
+    }
+}
+
+fn file_row_cmp(a: &FileRow, b: &FileRow, sort: PaneSort) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // 文件夹始终在文件之前（与升/降序无关），组内按所选列排序。
+    let grouped = b.is_dir.cmp(&a.is_dir);
+    if grouped != Ordering::Equal {
+        return grouped;
+    }
+    let by_column = match sort.column {
+        SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortColumn::Size => a.size.cmp(&b.size),
+        SortColumn::Modified => a.modified.cmp(&b.modified),
+        SortColumn::Type => file_row_extension(a)
+            .cmp(&file_row_extension(b))
+            .then_with(|| a.type_label.cmp(&b.type_label)),
+    };
+    let directed = match sort.direction {
+        SortDirection::Asc => by_column,
+        SortDirection::Desc => by_column.reverse(),
+    };
+    directed.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+fn sort_file_rows(rows: &mut [FileRow], sort: PaneSort) {
+    rows.sort_by(|a, b| file_row_cmp(a, b, sort));
+}
+
+/// 按名称把旧选中行映射到排序后的新索引（同目录内名称唯一）。
+fn remap_selection_by_name(
+    entries: &[FileRow],
+    selected_names: &BTreeSet<String>,
+    anchor_name: Option<&str>,
+) -> (BTreeSet<usize>, Option<usize>) {
+    let mut selected = BTreeSet::new();
+    let mut anchor = None;
+    for (idx, row) in entries.iter().enumerate() {
+        if selected_names.contains(&row.name) {
+            selected.insert(idx);
+        }
+        if anchor_name == Some(row.name.as_str()) {
+            anchor = Some(idx);
+        }
+    }
+    (selected, anchor)
+}
+
 #[derive(Clone, Debug)]
 struct MockNode {
     is_dir: bool,
@@ -521,12 +616,39 @@ struct PaneState {
     anchor: Option<usize>,
     error: Option<String>,
     path_input: Entity<InputState>,
+    /// 当前列排序（点击列头切换，两侧面板各自独立）。
+    sort: PaneSort,
+    /// 列表滚动句柄；进入新目录 / 换排序 / 重连时回到顶部。
+    scroll_handle: ScrollHandle,
 }
 
 impl PaneState {
     fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
+    }
+
+    fn reset_scroll(&self) {
+        self.scroll_handle.set_offset(Point::default());
+    }
+
+    /// 按 `sort` 重排条目，并按名称把原选中项/锚点映射到新索引。
+    fn apply_sort(&mut self, sort: PaneSort) {
+        self.sort = sort;
+        let selected_names: BTreeSet<String> = self
+            .selected_rows()
+            .into_iter()
+            .map(|(_, row)| row.name)
+            .collect();
+        let anchor_name = self
+            .anchor
+            .and_then(|idx| self.entries.get(idx))
+            .map(|row| row.name.clone());
+        sort_file_rows(&mut self.entries, sort);
+        let (selected, anchor) =
+            remap_selection_by_name(&self.entries, &selected_names, anchor_name.as_deref());
+        self.selected = selected;
+        self.anchor = anchor;
     }
 
     fn selected_indices(&self) -> Vec<usize> {
@@ -1077,6 +1199,8 @@ impl SftpView {
                 anchor: None,
                 error: local_error,
                 path_input: local_path_input,
+                sort: PaneSort::default(),
+                scroll_handle: ScrollHandle::new(),
             },
             remote: PaneState {
                 cwd: remote_cwd,
@@ -1085,6 +1209,8 @@ impl SftpView {
                 anchor: None,
                 error: remote_error,
                 path_input: remote_path_input,
+                sort: PaneSort::default(),
+                scroll_handle: ScrollHandle::new(),
             },
             mock_fs,
             show_hidden: false,
@@ -1165,6 +1291,7 @@ impl SftpView {
         }
     }
 
+    /// 重新连接（已连接时也可用）：工作器会强制断开旧会话并重新建立。
     fn retry_sftp(&mut self, cx: &mut Context<Self>) {
         if self.demo {
             return;
@@ -1173,8 +1300,24 @@ impl SftpView {
             return;
         }
         self.real_connecting = true;
+        self.real_connected = false;
         self.remote.error = None;
+        self.remote.entries.clear();
+        self.remote.clear_selection();
+        self.remote.reset_scroll();
         self.send_worker(SftpWorkerCommand::Retry);
+        cx.notify();
+    }
+
+    fn toggle_sort(&mut self, side: PaneSide, column: SortColumn, cx: &mut Context<Self>) {
+        let pane = match side {
+            PaneSide::Local => &mut self.local,
+            PaneSide::Remote => &mut self.remote,
+        };
+        let next = resolve_sort_click(pane.sort, column);
+        pane.apply_sort(next);
+        pane.reset_scroll();
+        self.active_side = side;
         cx.notify();
     }
 
@@ -1184,10 +1327,16 @@ impl SftpView {
                 self.real_connecting = false;
                 self.real_connected = true;
                 self.remote.error = None;
-                self.remote.cwd = home;
+                // 首次连接回到主目录；断线重连则尽量保持离开前的目录。
+                if self.remote.cwd.is_empty() || self.remote.cwd == "/" {
+                    self.remote.cwd = home;
+                    self.pending_cwd_sync = true;
+                }
                 self.remote.clear_selection();
                 self.remote.entries.clear();
-                self.pending_cwd_sync = true;
+                self.remote.reset_scroll();
+                let path = self.remote.cwd.clone();
+                self.send_worker(SftpWorkerCommand::ListDir { path });
             }
             SftpWorkerEvent::ConnectFailed { message } => {
                 self.real_connecting = false;
@@ -1195,6 +1344,21 @@ impl SftpView {
                 self.remote.entries.clear();
                 self.remote.clear_selection();
                 self.remote.error = Some(message);
+            }
+            SftpWorkerEvent::Disconnected { message } => {
+                self.real_connecting = false;
+                self.real_connected = false;
+                self.remote.entries.clear();
+                self.remote.clear_selection();
+                self.remote.error = Some(message.clone());
+                for item in self.transfers.iter_mut() {
+                    if matches!(item.status, TransferStatus::Running) {
+                        item.status = TransferStatus::Failed("连接已断开".into());
+                        item.speed_bps = 0.0;
+                        item.eta_secs = None;
+                    }
+                }
+                self.emit_toast(ToastKind::Warning, "SFTP 连接已断开", message, cx);
             }
             SftpWorkerEvent::Listing {
                 path,
@@ -1209,8 +1373,10 @@ impl SftpView {
                             self.remote.error = Some(err);
                         }
                         None => {
-                            self.remote.entries =
+                            let mut rows: Vec<FileRow> =
                                 entries.into_iter().map(remote_row_to_file_row).collect();
+                            sort_file_rows(&mut rows, self.remote.sort);
+                            self.remote.entries = rows;
                             self.remote.clear_selection();
                             self.remote.error = None;
                         }
@@ -1438,7 +1604,8 @@ impl SftpView {
             PaneSide::Local => {
                 let path = PathBuf::from(&self.local.cwd);
                 match read_local_dir(&path, self.show_hidden) {
-                    Ok(rows) => {
+                    Ok(mut rows) => {
+                        sort_file_rows(&mut rows, self.local.sort);
                         self.local.entries = rows;
                         self.local.error = None;
                     }
@@ -1452,7 +1619,8 @@ impl SftpView {
             PaneSide::Remote => {
                 if self.demo {
                     match self.mock_fs.list(&self.remote.cwd, self.show_hidden) {
-                        Ok(rows) => {
+                        Ok(mut rows) => {
+                            sort_file_rows(&mut rows, self.remote.sort);
                             self.remote.entries = rows;
                             self.remote.error = None;
                         }
@@ -1484,12 +1652,14 @@ impl SftpView {
                 let input = self.local.path_input.clone();
                 input.update(cx, |state, cx| state.set_value(new_cwd, window, cx));
                 self.reload_side(PaneSide::Local);
+                self.local.reset_scroll();
             }
             PaneSide::Remote => {
                 self.remote.cwd = new_cwd.clone();
                 let input = self.remote.path_input.clone();
                 input.update(cx, |state, cx| state.set_value(new_cwd, window, cx));
                 self.reload_side(PaneSide::Remote);
+                self.remote.reset_scroll();
             }
         }
         cx.notify();
@@ -2852,6 +3022,52 @@ impl SftpView {
 
     // ------------------------------------------------------------ 渲染
 
+    /// 可点击的列头：点击切换该列升/降序，当前排序列显示方向箭头。
+    fn sort_header_cell(
+        side: PaneSide,
+        side_u: u64,
+        column: SortColumn,
+        label: &'static str,
+        active: PaneSort,
+        width: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = cx.theme().clone();
+        let is_active = active.column == column;
+        let (arrow, arrow_color) = if is_active {
+            (
+                match active.direction {
+                    SortDirection::Asc => IconName::ArrowUp,
+                    SortDirection::Desc => IconName::ArrowDown,
+                },
+                theme.primary,
+            )
+        } else {
+            (IconName::ArrowDownUp, theme.muted_foreground.opacity(0.4))
+        };
+        let hover_bg = theme.accent;
+        let mut cell = div()
+            .id(format!("sftp-sort-{side_u}-{column:?}"))
+            .h_flex()
+            .items_center()
+            .gap(px(2.))
+            .h(px(20.))
+            .px(px(4.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .child(label)
+            .child(icon(arrow, 11., arrow_color))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_sort(side, column, cx);
+            }));
+        cell = match width {
+            Some(w) => cell.w(px(w)).justify_end().flex_shrink_0(),
+            None => cell.flex_1().min_w_0(),
+        };
+        cell
+    }
+
     fn render_pane(
         &mut self,
         side: PaneSide,
@@ -2860,30 +3076,35 @@ impl SftpView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let dark = theme.is_dark();
-        let (cwd, entries, selected, error, path_input, is_demo_remote) = match side {
-            PaneSide::Local => {
-                let p = &self.local;
-                (
-                    p.cwd.clone(),
-                    p.entries.clone(),
-                    p.selected.clone(),
-                    p.error.clone(),
-                    p.path_input.clone(),
-                    false,
-                )
-            }
-            PaneSide::Remote => {
-                let p = &self.remote;
-                (
-                    p.cwd.clone(),
-                    p.entries.clone(),
-                    p.selected.clone(),
-                    p.error.clone(),
-                    p.path_input.clone(),
-                    self.demo,
-                )
-            }
-        };
+        let (cwd, entries, selected, error, path_input, is_demo_remote, pane_sort, scroll_handle) =
+            match side {
+                PaneSide::Local => {
+                    let p = &self.local;
+                    (
+                        p.cwd.clone(),
+                        p.entries.clone(),
+                        p.selected.clone(),
+                        p.error.clone(),
+                        p.path_input.clone(),
+                        false,
+                        p.sort,
+                        p.scroll_handle.clone(),
+                    )
+                }
+                PaneSide::Remote => {
+                    let p = &self.remote;
+                    (
+                        p.cwd.clone(),
+                        p.entries.clone(),
+                        p.selected.clone(),
+                        p.error.clone(),
+                        p.path_input.clone(),
+                        self.demo,
+                        p.sort,
+                        p.scroll_handle.clone(),
+                    )
+                }
+            };
         let entries = entries;
         let real_remote = side == PaneSide::Remote && !self.demo;
         let visible_count = if real_remote && !self.show_hidden {
@@ -2972,8 +3193,12 @@ impl SftpView {
                             .h_flex()
                             .gap_2()
                             .items_center()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
@@ -3067,13 +3292,13 @@ impl SftpView {
                             this.toggle_hidden(cx);
                         })),
                     )
-                    .when(real_remote && !real_connected && !real_connecting, |s| {
+                    .when(real_remote && !real_connecting, |s| {
                         s.child(
                             Button::new(("sftp-retry", side_u))
                                 .xsmall()
                                 .outline()
                                 .icon(IconName::RotateCw)
-                                .label("重试连接")
+                                .label("重新连接")
                                 .on_click(cx.listener(|this, _, _, cx| this.retry_sftp(cx))),
                         )
                     }),
@@ -3160,10 +3385,11 @@ impl SftpView {
                 )),
             ));
 
-        // 列头
+        // 列头（可点击排序：再次点击同一列切换升/降序，两侧面板各自独立）
         let col_head = div()
             .h_flex()
             .items_center()
+            .gap(px(2.))
             .h(px(28.))
             .px(px(10.))
             .flex_shrink_0()
@@ -3173,31 +3399,71 @@ impl SftpView {
             .text_size(px(11.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
-            .child(div().flex_1().min_w_0().child(S::COL_NAME))
-            .child(div().w(px(72.)).text_right().child(S::COL_SIZE))
-            .child(div().w(px(128.)).text_right().child(S::COL_MODIFIED))
-            .child(div().w(px(92.)).text_right().child(S::COL_TYPE));
+            .child(Self::sort_header_cell(
+                side,
+                side_u,
+                SortColumn::Name,
+                S::COL_NAME,
+                pane_sort,
+                None,
+                cx,
+            ))
+            .child(Self::sort_header_cell(
+                side,
+                side_u,
+                SortColumn::Size,
+                S::COL_SIZE,
+                pane_sort,
+                Some(72.),
+                cx,
+            ))
+            .child(Self::sort_header_cell(
+                side,
+                side_u,
+                SortColumn::Modified,
+                S::COL_MODIFIED,
+                pane_sort,
+                Some(128.),
+                cx,
+            ))
+            .child(Self::sort_header_cell(
+                side,
+                side_u,
+                SortColumn::Type,
+                S::COL_TYPE,
+                pane_sort,
+                Some(92.),
+                cx,
+            ));
 
         // 文件列表
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(err) = &error {
-            rows.push(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .mx(px(12.))
-                    .mt(px(12.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(theme.danger.opacity(0.1))
-                    .text_color(theme.danger)
-                    .text_size(px(12.))
-                    .child(icon(IconName::CircleAlert, 14., theme.danger))
-                    .child(err.clone())
-                    .into_any_element(),
-            );
+            let banner = div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .mx(px(12.))
+                .mt(px(12.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(theme.danger.opacity(0.1))
+                .text_color(theme.danger)
+                .text_size(px(12.))
+                .child(icon(IconName::CircleAlert, 14., theme.danger))
+                .child(div().flex_1().min_w_0().child(err.clone()))
+                .when(real_remote && !real_connecting, |s| {
+                    s.child(
+                        Button::new(("sftp-retry-banner", side_u))
+                            .xsmall()
+                            .outline()
+                            .icon(IconName::RotateCw)
+                            .label("重新连接")
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_sftp(cx))),
+                    )
+                });
+            rows.push(banner.into_any_element());
         }
         if real_remote && real_connecting && error.is_none() {
             rows.push(
@@ -3239,7 +3505,7 @@ impl SftpView {
                         )
                     })
                     .child(if real_remote && !real_connected {
-                        "远端未连接，请点击右上角「重试连接」"
+                        "远端未连接，请点击右上角「重新连接」"
                     } else {
                         S::EMPTY_DIR
                     })
@@ -3411,6 +3677,7 @@ impl SftpView {
 
         let list = div()
             .id(("sftp-list", side_u))
+            .track_scroll(&scroll_handle)
             .v_flex()
             .flex_1()
             .min_h_0()
@@ -4937,11 +5204,147 @@ impl Render for SftpView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChecksumAlgorithm, LocalChecksumInput, checksum_local_files, collect_local_folder_inputs,
-        finalize_checksum_results,
+        ChecksumAlgorithm, FileRow, LocalChecksumInput, PaneSort, SortColumn, SortDirection,
+        checksum_local_files, collect_local_folder_inputs, finalize_checksum_results,
+        remap_selection_by_name, resolve_sort_click, sort_file_rows,
     };
     use lilac_sftp::ChecksumHasher;
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
+
+    fn test_row(name: &str, is_dir: bool, size: u64, modified: Option<i64>) -> FileRow {
+        FileRow {
+            name: name.to_string(),
+            is_dir,
+            is_symlink: false,
+            size,
+            modified,
+            type_label: if is_dir {
+                "文件夹".into()
+            } else {
+                "文件".into()
+            },
+        }
+    }
+
+    fn sorted_names(rows: &[FileRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_click_toggles_direction_and_switches_column() {
+        let initial = PaneSort::default();
+        assert_eq!(
+            resolve_sort_click(initial, SortColumn::Name),
+            PaneSort {
+                column: SortColumn::Name,
+                direction: SortDirection::Desc,
+            }
+        );
+        assert_eq!(
+            resolve_sort_click(
+                PaneSort {
+                    column: SortColumn::Name,
+                    direction: SortDirection::Desc,
+                },
+                SortColumn::Size,
+            ),
+            PaneSort {
+                column: SortColumn::Size,
+                direction: SortDirection::Asc,
+            }
+        );
+    }
+
+    #[test]
+    fn file_rows_sort_by_each_column_with_folders_first() {
+        let base = || {
+            vec![
+                test_row("b.txt", false, 20, Some(200)),
+                test_row("a_dir", true, 0, Some(300)),
+                test_row("a.md", false, 10, Some(100)),
+                test_row("z_dir", true, 0, Some(50)),
+                test_row("c.txt", false, 30, None),
+            ]
+        };
+
+        // 名称升序：文件夹在前，组内按名称。
+        let mut rows = base();
+        sort_file_rows(
+            &mut rows,
+            PaneSort {
+                column: SortColumn::Name,
+                direction: SortDirection::Asc,
+            },
+        );
+        assert_eq!(
+            sorted_names(&rows),
+            vec!["a_dir", "z_dir", "a.md", "b.txt", "c.txt"]
+        );
+
+        // 大小降序：文件夹仍在最前，文件按大小从大到小。
+        let mut rows = base();
+        sort_file_rows(
+            &mut rows,
+            PaneSort {
+                column: SortColumn::Size,
+                direction: SortDirection::Desc,
+            },
+        );
+        assert_eq!(
+            sorted_names(&rows),
+            vec!["a_dir", "z_dir", "c.txt", "b.txt", "a.md"]
+        );
+
+        // 修改时间升序：无时间戳排最前，然后按时间。
+        let mut rows = base();
+        sort_file_rows(
+            &mut rows,
+            PaneSort {
+                column: SortColumn::Modified,
+                direction: SortDirection::Asc,
+            },
+        );
+        assert_eq!(
+            sorted_names(&rows),
+            vec!["z_dir", "a_dir", "c.txt", "a.md", "b.txt"]
+        );
+
+        // 类型（扩展名）升序：无扩展名在前，然后按扩展名字母序（md < txt）。
+        let mut rows = base();
+        sort_file_rows(
+            &mut rows,
+            PaneSort {
+                column: SortColumn::Type,
+                direction: SortDirection::Asc,
+            },
+        );
+        assert_eq!(
+            sorted_names(&rows),
+            vec!["a_dir", "z_dir", "a.md", "b.txt", "c.txt"]
+        );
+    }
+
+    #[test]
+    fn selection_remaps_by_name_after_sorting() {
+        let mut rows = vec![
+            test_row("b.txt", false, 20, Some(200)),
+            test_row("a.md", false, 10, Some(100)),
+            test_row("c.txt", false, 30, Some(300)),
+        ];
+        let selected_names: BTreeSet<String> = ["c.txt".to_string()].into_iter().collect();
+        sort_file_rows(
+            &mut rows,
+            PaneSort {
+                column: SortColumn::Name,
+                direction: SortDirection::Asc,
+            },
+        );
+        assert_eq!(sorted_names(&rows), vec!["a.md", "b.txt", "c.txt"]);
+        let (selected, anchor) = remap_selection_by_name(&rows, &selected_names, Some("c.txt"));
+        assert_eq!(selected, BTreeSet::from([2]));
+        assert_eq!(anchor, Some(2));
+    }
 
     #[test]
     fn local_checksum_files_known_vectors_and_errors() {

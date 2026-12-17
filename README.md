@@ -13,7 +13,7 @@
 ## 功能
 
 **主机与凭据**
-- 主机树：分组（可折叠）、搜索、多选/右键菜单、快速连接（`user@host[:port]`）、最近连接。
+- 主机树：分组（可折叠）、搜索、多选/右键菜单、快速连接（`user@host[:port]`）、最近连接。同一主机可**重复打开多个终端 / SFTP 标签**（每次连接都是独立会话，重复标签标题以序号如 `(2)` 区分）；右键菜单还可「创建副本」复制整条主机配置（含密码）。
 - 认证：密码 / 共享凭据（私钥或 Agent）/ 无密码；密码登录自动优先 keyboard-interactive（兼容堡垒机），支持 TOTP（RFC 6238）自动应答。
 - 凭据：密码、OpenSSH/PEM/PPK(v2/v3) 私钥、SSH Agent（Unix `SSH_AUTH_SOCK`；Windows OpenSSH agent / Pageant）、Ed25519 现场生成、公钥复制。
 - 迁移导入：PuTTY（`.reg` 导出、`~/.putty/sessions`、Windows 注册表）、WinSCP（INI、Windows 注册表）、OpenSSH `config`、`known_hosts`、私钥文件（含 `.ppk`）；密码不导入。
@@ -26,10 +26,11 @@
 - 终端能力：真彩/256 色、**Kitty 键盘协议**（Shift+Enter 等）、括号粘贴、SGR 鼠标上报、**OSC 52 只写剪贴板**（opencode / nvim / tmux 复制可用）、仅图片剪贴板时替按 Ctrl+V（Claude Code / Codex / opencode 读图）、字符/词/行/块选择、搜索、IME 输入、OSC 9/777 通知、字号缩放、光标闪烁、焦点上报。
 
 **SFTP（`russh-sftp 4.0.0`）**
-- WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。
+- WinSCP Commander 风格双栏：本地 / 远程独立路径栏、列表（名称/大小/修改时间/权限）、隐藏文件开关、新建/重命名/删除、双击进入目录。**列头可点击排序**（名称/大小/修改时间/类型，再次点击切换升降序，文件夹始终在文件之前，本地与远程面板各自独立、切换排序时选中项保持）；**进入新目录时列表自动回到顶部**（含双击、面包屑、路径输入、上级与同步浏览跟随）。
 - **多选 / 全选**：单击单选、Ctrl/Cmd+单击切换、Shift+单击连选；面板顶部「全选」按钮与 `Ctrl+A`，底部显示已选数量与文件总大小；上传 / 下载 / 批量删除均对所选全部项目生效。
 - **右键菜单**：文件行右键可选择上传 / 下载、计算 **MD5 / SHA-1 / SHA-256** 校验值、重命名、删除、复制路径；空白处右键可刷新、新建文件夹、全选。校验值优先在**远端服务器直接计算**（`sha256sum` / `sha1sum` / `md5sum`，兼容 macOS `shasum` / `md5` 与 Windows PowerShell `Get-FileHash`），只回传摘要、不传输文件内容；支持**文件夹递归计算**，结果窗口显示每个文件摘要与「目录汇总校验值」，可逐项或全部复制；本地文件后台流式计算。若远端缺少系统校验工具，自动上传内置的跨平台静态助手 `lilac-sum` 到远端 `~/.local/bin/lilac-sum`（按版本复用，仅首次上传；内置 Linux x86_64 / aarch64 静态可执行文件），随后直接调用助手计算；仅当远端平台不支持或上传/执行失败时才回退 SFTP 流式读取，并在结果窗口明确标注。
 - **拖拽传输**：本地文件/文件夹行拖到远端面板或远端目录行即上传，远端文件/文件夹行拖到本地面板或本地目录行即下载（支持多选与目录递归，高亮目标面板并显示拖拽预览）；从系统文件管理器拖入 SFTP 标签页即上传到当前远端目录。
+- **断线重连**：远端主动关闭连接时后台自动检测（空闲轮询 + 操作失败检查），面板立即显示「未连接」横幅与断开提示；远端面板右上角与错误横幅均有「重新连接」按钮，已连接时点击也会强制重建会话；重连后恢复到离开前的远端目录并保持排序。
 - **同步浏览**：顶部开关；在任一侧进入子目录、返回上级、点击面包屑或输入路径时，另一侧自动跟随相同的相对路径（本地不存在的目标会保持原地）。
 - **传输备份**：顶部开关（默认开启）；上传 / 下载前自动把**将被覆盖的目标端文件**备份到本地 `<data_dir>/sync-records/records/<id>/`（上传备份远端旧文件、下载备份本地旧文件），并写入同步记录索引；开启备份时覆盖写入，关闭时保持“目标存在则跳过”策略。
 - **同步记录窗口**：标题栏「同步记录」图标（带记录数角标）打开独立窗口，查看每次传输的主机/方向/目录/文件清单/备份大小，可单文件或整条记录「恢复」（本地备份直接写回；远端备份通过当前已连接的同主机 SFTP 会话写回原始路径），也可删除记录及备份。
@@ -107,13 +108,14 @@ dev/                          本地 sshd 联调脚本
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型、同步记录与 SFTP 校验命令解析 12、`lilac-sum` 校验助手 1、`lilac-mem` 13、`lilac-integrity` 8，共 **193 项单元/集成测试 + 2 项文档测试通过**。
-- 构建产物：Windows `dist/lilac.exe` 32,601,600 字节（31.09 MiB，便携 zip 13,749,210 字节 / 13.11 MiB，SHA-256 `548947c9463939259cdc587ecb5b36cfcea9f5e4f0821292b605c10d29e9f192`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 41（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型、同步记录与 SFTP 校验命令解析/排序 15、`lilac-sum` 校验助手 1、`lilac-mem` 13、`lilac-integrity` 8，共 **196 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 32,639,488 字节（31.13 MiB，便携 zip 13,763,263 字节 / 13.13 MiB，SHA-256 `b879798d9429c73125a0d68e0ad8f8d6c34846acd95477f0209cb39ea1d8d444`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
 - SFTP 新功能实测（真实 OpenSSH + Xvfb）：全选 / Ctrl 多选并批量上传；开启同步浏览后本地进入 `testdir` 远端自动跟随 `/home/lilac/testdir`；上传覆盖前备份远端旧内容、下载覆盖前备份本地旧内容（备份文件内容与索引核对一致）；点击标题栏「同步记录」打开独立窗口，恢复本地旧文件与远端旧文件均成功写回，记录状态变为「已恢复」。
 - SFTP 右键菜单 / 拖拽实测（真实 OpenSSH + Xvfb）：本地 `abc.txt` 右键计算 MD5 为 `900150983cd24fb0d6963f7d28e17f72`、远端 `upload-me.txt` 计算 SHA-1 为 `4574bba3f1df9ba3862a02ff0b2c47a6b0f986fb`；远端文件夹 `testdir` 递归 SHA-256 列出 `drag_upload.txt` / `inside.txt` 摘要（与 `sha256sum` 一致）并生成目录汇总 `588b1066660dd74da6d4084f080537b9f5fd88703cd2e85579a1500fe4a00db9`，结果窗口标注「计算方式：远端服务器直接计算（仅传回摘要，不传输文件内容）」；拖动本地 `drag_upload.txt` 到远端面板显示「上传」预览并成功出现在远端（17 B）；拖动远端 `download-me.txt` 到本地面板成功写入本地且内容正确（21 B）；拖到远端 `testdir` 目录行时上传至 `/home/lilac/testdir/drag_upload.txt`；同步记录计数与传输队列状态正常。
+- SFTP 排序/回顶/重连/重复主机实测（真实 OpenSSH + Xvfb）：远端 `sorttest` 点击「大小」列头升序为 3 B→50 B→100 B→500 B→9.8 KB、再次点击降序反转（文件夹 `adir` 始终在最前，箭头指示当前列与方向）；本地含 40 文件目录滚到中部（`file_20` 处）后经路径栏进入另一目录，列表从首项 `zzfile_01.txt` 开始显示；服务端杀掉 SFTP 会话进程后 1 秒内检测到断开并显示「未连接」横幅与「重新连接」按钮，点击后在原目录 `/home/lilac/sorttest` 恢复连接且大小降序排序保持，已连接时点击工具栏「重新连接」同样强制重建会话（sshd 日志可见新会话）；同一保存主机连续双击打开两个终端标签（`duphost`、`duphost (2)`）并经右键菜单打开两个 SFTP 标签（`SFTP · duphost`、`SFTP · duphost (2)`），各自独立连接成功。
 - 用户态内存安全实测：`DynamicSecret` 分片/密钥份额空闲不可访问、访问阈值轮转、分片篡改 AEAD 失败、并发与 panic fail-closed、`GuardedPage` 保护切换测试通过；运行时 `mprotect` 篡改自身 `.text` 一个字节即被 `image-text` 哈希检出，恢复后通过；合成 PE 重定位测试验证 DIR64/负偏移/异常重定位表处理；`strace -f` 跟踪下 `verify_now` 报告 `TracerPid`，`Store::open` 返回错误并阻止打开保险库；Xvfb 下首次主密码设置、解锁、等待超过 10 秒周期复检、锁定再解锁均正常。
 
 ## 已知限制 / 后续路线

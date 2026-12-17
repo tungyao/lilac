@@ -1314,19 +1314,22 @@ impl LilacApp {
             return;
         }
         let is_saved_host = self.hosts.iter().any(|h| h.id == host.id);
-        // 已打开同一主机的终端则直接切换过去
-        if is_saved_host
-            && let Some(existing_tab) = self.tabs.iter().position(|t| match &t.kind {
-                TabKind::Terminal(term_id) => self.terminals.iter().any(|term| {
-                    &term.id == term_id && term.host_id.as_deref() == Some(host.id.as_str())
-                }),
-                _ => false,
-            })
-        {
-            self.active_tab = existing_tab;
-            cx.notify();
-            return;
-        }
+        // 同一主机允许重复打开：每次连接都新建独立终端标签（服务端可能同时
+        // 保持多个会话），不再切换到已打开的同主机标签。重复标签标题加序号区分。
+        let tab_title = if is_saved_host {
+            let same_host_tabs = self
+                .terminals
+                .iter()
+                .filter(|term| term.host_id.as_deref() == Some(host.id.as_str()))
+                .count();
+            if same_host_tabs > 0 {
+                format!("{} ({})", host.display_name(), same_host_tabs + 1)
+            } else {
+                host.display_name()
+            }
+        } else {
+            host.display_name()
+        };
 
         let prepared = match ssh_backend::prepare_connection(
             &self.data_dir,
@@ -1394,7 +1397,7 @@ impl LilacApp {
             } else {
                 None
             },
-            host.display_name(),
+            tab_title,
             host.display_name(),
             host.address.clone(),
             host.port,
@@ -1894,7 +1897,7 @@ impl LilacApp {
             return;
         }
         let mut prepared: Option<ssh_backend::PreparedConnection> = None;
-        let info = if let Some(id) = host_id {
+        let mut info = if let Some(id) = host_id {
             let Some(host) = self.hosts.iter().find(|h| h.id == id).cloned() else {
                 self.add_toast(
                     ToastKind::Error,
@@ -1954,18 +1957,22 @@ impl LilacApp {
             return;
         };
 
-        // 已打开同一主机的 SFTP 标签则直接切换
+        // 同一主机允许重复打开多个 SFTP 标签（各自独立的 SSH/SFTP 会话）；
+        // 重复标签标题加序号区分。需要回到已有标签时直接点标签即可。
         if let Some(existing_id) = &info.host_id {
             let existing_id = existing_id.clone();
-            if let Some(pos) = self.tabs.iter().position(|t| match &t.kind {
-                TabKind::Sftp(view) => {
-                    view.read(cx).host_id.as_deref() == Some(existing_id.as_str())
-                }
-                _ => false,
-            }) {
-                self.active_tab = pos;
-                cx.notify();
-                return;
+            let same_host_tabs = self
+                .tabs
+                .iter()
+                .filter(|t| match &t.kind {
+                    TabKind::Sftp(view) => {
+                        view.read(cx).host_id.as_deref() == Some(existing_id.as_str())
+                    }
+                    _ => false,
+                })
+                .count();
+            if same_host_tabs > 0 {
+                info.title = format!("{} ({})", info.title, same_host_tabs + 1);
             }
         }
 

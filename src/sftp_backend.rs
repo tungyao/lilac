@@ -122,6 +122,10 @@ pub enum SftpWorkerEvent {
     ConnectFailed {
         message: String,
     },
+    /// 已建立的连接被远端关闭（或底层连接失效）；工作器已清理会话等待重试。
+    Disconnected {
+        message: String,
+    },
     Listing {
         path: String,
         entries: Vec<RemoteEntryRow>,
@@ -256,11 +260,12 @@ async fn establish(
     Ok((connection, client, home))
 }
 
+/// 列目录并回发 `Listing` 事件；返回是否成功（失败时调用方可检查连接是否已断开）。
 async fn list_dir(
     client: &Arc<SftpClient>,
     path: &str,
     event_tx: &UnboundedSender<SftpWorkerEvent>,
-) {
+) -> bool {
     match client.list_dir(path).await {
         Ok(entries) => {
             let _ = event_tx.send(SftpWorkerEvent::Listing {
@@ -268,6 +273,7 @@ async fn list_dir(
                 entries: convert_entries(entries),
                 error: None,
             });
+            true
         }
         Err(err) => {
             let _ = event_tx.send(SftpWorkerEvent::Listing {
@@ -275,9 +281,32 @@ async fn list_dir(
                 entries: Vec::new(),
                 error: Some(format!("无法读取远程目录：{err}")),
             });
+            false
         }
     }
 }
+
+/// 拆除当前会话：停转发器、取消未完成传输、断开 SSH（重复调用安全）。
+async fn teardown_sftp_session(
+    conn: &mut Option<Arc<Connection>>,
+    client: &mut Option<Arc<SftpClient>>,
+    manager: &mut Option<TransferManager>,
+    forwarder_stop: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    if let Some(stop) = forwarder_stop.take() {
+        let _ = stop.send(());
+    }
+    if let Some(mgr) = manager.take() {
+        mgr.cancel_all();
+    }
+    *client = None;
+    if let Some(connection) = conn.take() {
+        let _ = connection.disconnect().await;
+    }
+}
+
+const DISCONNECTED_MESSAGE: &str =
+    "与远端主机的连接已断开（服务器已关闭连接）。可点击右上角「重新连接」再次连接。";
 
 fn operation_toast(
     result: Result<(), lilac_sftp::SftpError>,
@@ -1403,7 +1432,7 @@ pub async fn run_sftp_worker(
     let mut manager: Option<TransferManager> = None;
     let mut forwarder_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
 
-    // 首次连接
+    // 首次连接（Connected 后由 UI 按当前/主目录发起 ListDir，以便重连时保目录）
     match establish(&prepared, prompts.clone(), config.clone()).await {
         Ok((connection, client_arc, home)) => {
             conn = Some(Arc::new(connection));
@@ -1411,8 +1440,7 @@ pub async fn run_sftp_worker(
             let mgr = TransferManager::new(client_arc.clone());
             manager = Some(mgr.clone());
             forwarder_stop = Some(spawn_transfer_forwarder(mgr, event_tx.clone()));
-            let _ = event_tx.send(SftpWorkerEvent::Connected { home: home.clone() });
-            list_dir(&client_arc, &home, &event_tx).await;
+            let _ = event_tx.send(SftpWorkerEvent::Connected { home });
         }
         Err(message) => {
             let _ = event_tx.send(SftpWorkerEvent::ConnectFailed { message });
@@ -1420,14 +1448,29 @@ pub async fn run_sftp_worker(
     }
 
     loop {
-        let Some(command) = command_rx.recv().await else {
-            break;
+        let command = tokio::select! {
+            maybe = command_rx.recv() => match maybe {
+                Some(command) => command,
+                None => break,
+            },
+            // 空闲时轮询底层连接是否被远端关闭，及时向上层报告断开并清理，
+            // 使「重新连接」按钮在远端主动 close 之后始终可用。
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if conn.as_ref().is_some_and(|c| c.is_closed()) {
+                    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop).await;
+                    let _ = event_tx.send(SftpWorkerEvent::Disconnected {
+                        message: DISCONNECTED_MESSAGE.into(),
+                    });
+                }
+                continue;
+            }
         };
         match command {
             SftpWorkerCommand::Retry => {
-                if conn.is_some() {
-                    continue;
-                }
+                // 强制重连：无论旧会话是否已失效都先拆除，再建立新连接，
+                // 避免远端已关闭连接时重试被「已有连接」拦截而无响应。
+                teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop)
+                    .await;
                 match establish(&prepared, prompts.clone(), config.clone()).await {
                     Ok((connection, client_arc, home)) => {
                         conn = Some(Arc::new(connection));
@@ -1435,8 +1478,7 @@ pub async fn run_sftp_worker(
                         let mgr = TransferManager::new(client_arc.clone());
                         manager = Some(mgr.clone());
                         forwarder_stop = Some(spawn_transfer_forwarder(mgr, event_tx.clone()));
-                        let _ = event_tx.send(SftpWorkerEvent::Connected { home: home.clone() });
-                        list_dir(&client_arc, &home, &event_tx).await;
+                        let _ = event_tx.send(SftpWorkerEvent::Connected { home });
                     }
                     Err(message) => {
                         let _ = event_tx.send(SftpWorkerEvent::ConnectFailed { message });
@@ -1491,7 +1533,7 @@ pub async fn run_sftp_worker(
                                 toast: Some((
                                     ToastKind::Warning,
                                     "SFTP 未连接".into(),
-                                    "会话尚未连接，请先点击「重试连接」。".into(),
+                                    "会话尚未连接，请先点击「重新连接」。".into(),
                                 )),
                             });
                         }
@@ -1500,7 +1542,19 @@ pub async fn run_sftp_worker(
                 };
                 match other {
                     SftpWorkerCommand::ListDir { path } => {
-                        list_dir(&client_arc, &path, &event_tx).await;
+                        let ok = list_dir(&client_arc, &path, &event_tx).await;
+                        if !ok && conn.as_ref().is_some_and(|c| c.is_closed()) {
+                            teardown_sftp_session(
+                                &mut conn,
+                                &mut client,
+                                &mut manager,
+                                &mut forwarder_stop,
+                            )
+                            .await;
+                            let _ = event_tx.send(SftpWorkerEvent::Disconnected {
+                                message: DISCONNECTED_MESSAGE.into(),
+                            });
+                        }
                     }
                     SftpWorkerCommand::Mkdir { path } => {
                         let result = client_arc.mkdir(&path).await;
@@ -1818,15 +1872,7 @@ pub async fn run_sftp_worker(
     }
 
     // 清理：停止事件转发、取消队列并断开底层 SSH 连接
-    drop(forwarder_stop);
-    if let Some(mgr) = &manager {
-        mgr.cancel_all();
-    }
-    drop(manager);
-    drop(client);
-    if let Some(connection) = conn {
-        let _ = connection.disconnect().await;
-    }
+    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop).await;
 }
 
 #[cfg(test)]
