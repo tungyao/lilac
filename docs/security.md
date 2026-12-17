@@ -54,8 +54,8 @@ Lilac 的安全加固分为两层：**当前已实现的用户态层**（`lilac-
 
 | 检查项 | 内容 | 级别 |
 |---|---|---|
-| `debugger` | Linux：遍历 `/proc/self/task/*/status` 检查任意线程 `TracerPid != 0`；Windows：`IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、`NtQueryInformationProcess(ProcessDebugPort / ProcessDebugObjectHandle / ProcessDebugFlags)`、`NtQuerySystemInformation(SystemKernelDebuggerInformation)` | 致命 |
-| `image-text` | Linux 解析 ELF64、Windows 解析 PE32+：逐个哈希可执行节（磁盘文件 vs 进程内映射页），比对磁盘与内存摘要，检测 inline hook、运行时补丁 | 致命 |
+| `debugger` | Linux：遍历 `/proc/self/task/*/status` 检查任意线程 `TracerPid != 0`；Windows：`IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、`NtQueryInformationProcess(ProcessDebugPort / ProcessDebugObjectHandle / ProcessDebugFlags)`。内核调试器/虚拟化层不在用户态检查范围（此前 `NtQuerySystemInformation(SystemKernelDebuggerInformation)` 在 VBS/Hyper-V 环境误报，已移除） | 致命 |
+| `image-text` | Linux 解析 ELF64、Windows 解析 PE32+：逐个哈希可执行节并与进程内映射页比对，检测 inline hook、运行时补丁。Windows 会按实际 ASLR 加载基址对磁盘文件应用 PE 基址重定位（`DIR64`/`HIGHLOW`）后再计算期望摘要，避免把合法的 `.text` 重定位指针误报为篡改 | 致命 |
 | `memory-protections` | Linux 解析 `/proc/self/maps`，Windows `VirtualQuery` 遍历地址空间：扫描可写可执行（RWX）映射；自身映像出现 RWX 为致命，其它匿名/JIT/图形驱动 RWX 仅告警 | 自身致命，其它告警 |
 | `loader-environment` | 检测 `LD_PRELOAD`、`LD_AUDIT`、`DYLD_INSERT_LIBRARIES` 非空 | 告警 |
 
@@ -92,16 +92,16 @@ Lilac 的安全加固分为两层：**当前已实现的用户态层**（`lilac-
 
 ## 5. 验证结果
 
-- 单元测试：`lilac-mem` 13 项、`lilac-integrity` 6 项全部通过（全工作区 184 项单元/集成测试 + 2 项文档测试通过）。
+- 单元测试：`lilac-mem` 13 项、`lilac-integrity` 8 项全部通过（全工作区 186 项单元/集成测试 + 2 项文档测试通过）。
   - 覆盖：`DynamicSecret` 空/短/长/Unicode 数据往返；空闲分片与密钥份额不可访问；访问阈值触发代数递增与轮转；手动轮转；分片篡改触发 AEAD 失败；并发访问串行化；panic 后 Mutex 中毒 fail-closed；`GuardedPage` 保护切换与随机非连续地址；`harden_process` 禁用 core dump 与 `PR_GET_DUMPABLE == 0`。
-  - `lilac-integrity`：正常进程全部检查通过且代码段摘要存在；运行时用 `mprotect` 篡改自身 `.text` 一个字节后 `image-text` 检出哈希不匹配，恢复后再次通过；致命/告警汇总逻辑测试。
+  - `lilac-integrity`：正常进程全部检查通过且代码段摘要存在；运行时用 `mprotect` 篡改自身 `.text` 一个字节后 `image-text` 检出哈希不匹配，恢复后再次通过；合成 PE 测试验证 `DIR64` 正/负加载偏移重定位、原磁盘字节不被修改及异常重定位表拒绝；致命/告警汇总逻辑测试。
 - 调试器检测实测：`strace -f cargo test -p lilac-integrity ...` 下，`verify_now()` 明确报告 `debugger：检测到调试器或跟踪：TracerPid=<pid>` 并使测试失败（符合预期）。
 - 保险库门禁实测：`strace -f cargo test --lib backend::tests::real_vault_round_trips_hosts_groups_and_secrets` 下，`Store::open` 返回错误 `Some("内存完整性校验失败，已阻止访问保险库：debugger：检测到调试器或跟踪：TracerPid=<pid>")`，保险库未打开。
 - Xvfb + lavapipe 真实 GUI 实测：
   - 全新数据目录首次启动 → 设置主密码 → 进入欢迎页（校验通过）；
   - 停留超过 10 秒收到周期扫描，无错误 Toast、保持解锁；
   - 点击标题栏锁定 → 输入主密码解锁成功（全新完整性校验 + DynamicSecret DEK 加载正常）。
-- Windows 交叉编译检查：`cargo check --target x86_64-pc-windows-gnu` 全工作区通过（包含新增 `lilac-mem` / `lilac-integrity` 的 Windows FFI 分支；Windows 真机行为仍需后续测试）。
+- Windows 交叉编译检查：`cargo check --target x86_64-pc-windows-gnu` 全工作区通过（包含新增 `lilac-mem` / `lilac-integrity` 的 Windows FFI 分支；PE 重定位修复后重新构建 release exe；Windows 真机行为仍需后续测试）。
 
 ## 6. 后续路线（尚未实现）
 

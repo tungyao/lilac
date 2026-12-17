@@ -57,7 +57,7 @@ pub(crate) fn detect_debugger() -> Result<(), String> {
 
         use crate::win::{
             CheckRemoteDebuggerPresent, GetCurrentProcess, IsDebuggerPresent,
-            NtQueryInformationProcess, NtQuerySystemInformation, SystemKernelDebuggerInformation,
+            NtQueryInformationProcess,
         };
 
         let mut reasons: Vec<String> = Vec::new();
@@ -113,23 +113,6 @@ pub(crate) fn detect_debugger() -> Result<(), String> {
         };
         if status >= 0 && debug_flags == 0 {
             reasons.push("ProcessDebugFlags".into());
-        }
-
-        // SystemKernelDebuggerInformation (0x23)
-        let mut kd = SystemKernelDebuggerInformation {
-            debugger_enabled: 0,
-            debugger_not_present: 1,
-        };
-        let status = unsafe {
-            NtQuerySystemInformation(
-                0x23,
-                (&mut kd as *mut SystemKernelDebuggerInformation).cast::<c_void>(),
-                core::mem::size_of::<SystemKernelDebuggerInformation>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if status >= 0 && kd.debugger_enabled != 0 {
-            reasons.push("KernelDebugger".into());
         }
 
         if reasons.is_empty() {

@@ -24,12 +24,6 @@ pub(crate) struct MemoryBasicInformation {
 
 const _: () = assert!(core::mem::size_of::<MemoryBasicInformation>() == 48);
 
-#[repr(C)]
-pub(crate) struct SystemKernelDebuggerInformation {
-    pub debugger_enabled: u8,
-    pub debugger_not_present: u8,
-}
-
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub(crate) fn IsDebuggerPresent() -> i32;
@@ -53,12 +47,6 @@ unsafe extern "system" {
         process_information_class: u32,
         process_information: *mut c_void,
         process_information_length: u32,
-        return_length: *mut u32,
-    ) -> i32;
-    pub(crate) fn NtQuerySystemInformation(
-        system_information_class: u32,
-        system_information: *mut c_void,
-        system_information_length: u32,
         return_length: *mut u32,
     ) -> i32;
 }

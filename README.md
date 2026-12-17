@@ -41,7 +41,7 @@
 
 **用户态内存安全（`lilac-mem` / `lilac-integrity`）**
 - **动态秘密内存**：保险库 DEK 存于 `DynamicSecret`——XChaCha20-Poly1305 加密后拆成 3 个随机独立 guarded page 分片，密钥再以 XOR 拆成 2 个独立 guarded page 份额；页前后随机守卫页、`mlock`/`VirtualLock` 锁页、Linux `MADV_DONTDUMP`/`MADV_WIPEONFORK`，空闲时全部 `PROT_NONE`/`PAGE_NOACCESS`；读取时仅在临时 guarded scratch 页短暂解密并立即擦除；每 16 次访问或 30 秒自动轮换密钥/nonce 到新随机页并擦除旧页；任一分片被改触发 AEAD 校验失败；`Debug` 脱敏、panic 中毒 fail-closed。
-- **额外内存完整性校验（门禁）**：启动进程加固（Unix 禁用 core dump / Linux `PR_SET_DUMPABLE=0` / Windows 关闭错误弹窗）；打开保险库、解锁、保存主密码、建立终端连接、打开 SFTP 前强制全新校验，所有秘密读写再经过 2 秒缓存门禁；解锁态每 10 秒后台复检，失败立即锁定保险库、关闭会话并提示。检查项：Linux `TracerPid` / Windows `IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、`NtQueryInformationProcess`（DebugPort/DebugObjectHandle/DebugFlags）与内核调试状态；ELF64/PE32+ 可执行节磁盘与进程内存 SHA-256 对比（发现 inline hook/热补丁）；自身映像 RWX 映射为致命、其它 RWX 仅告警；`LD_PRELOAD` 等预加载环境变量告警。
+- **额外内存完整性校验（门禁）**：启动进程加固（Unix 禁用 core dump / Linux `PR_SET_DUMPABLE=0` / Windows 关闭错误弹窗）；打开保险库、解锁、保存主密码、建立终端连接、打开 SFTP 前强制全新校验，所有秘密读写再经过 2 秒缓存门禁；解锁态每 10 秒后台复检，失败立即锁定保险库、关闭会话并提示。检查项：Linux `TracerPid` / Windows `IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、`NtQueryInformationProcess`（DebugPort/DebugObjectHandle/DebugFlags）；ELF64/PE32+ 可执行节磁盘与进程内存 SHA-256 对比（Windows 期望值按实际 ASLR 基址先应用 PE 基址重定位再比对，发现 inline hook/热补丁）；自身映像 RWX 映射为致命、其它 RWX 仅告警；`LD_PRELOAD` 等预加载环境变量告警。
 - 威胁模型、机制细节与实测记录见 [`docs/security.md`](docs/security.md)。当前为**用户态层**；内核句柄剥离驱动、CR3/EPT 隐藏页、Windows Hello/TPM 硬件托管与签名清单为后续阶段。
 
 **界面**
@@ -94,7 +94,7 @@ crates/lilac-term/            终端内核：alacritty_terminal、Kitty 键盘�
 crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、IME、搜索条（22 测试）
 crates/lilac-import/          PuTTY / WinSCP / OpenSSH / PPK 导入（16 测试）
 crates/lilac-mem/             用户态动态秘密内存：guard page、锁页、加密分片与自动轮转（13 测试）
-crates/lilac-integrity/       用户态完整性校验：调试器、代码段哈希、RWX 扫描与门禁（6 测试）
+crates/lilac-integrity/       用户态完整性校验：调试器、代码段哈希（PE 重定位感知）、RWX 扫描与门禁（8 测试）
 docs/                         调研、架构契约、安全文档、各模块 notes、Windows 构建文档、截图
 packaging/ scripts/ .github/ 图标、Windows 清单与 shader、构建脚本、CI
 dev/                          本地 sshd 联调脚本
@@ -102,13 +102,13 @@ dev/                          本地 sshd 联调脚本
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 39（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22（另 1 文档测试）、`lilac` 应用模型与同步记录 9、`lilac-mem` 13、`lilac-integrity` 6，共 **184 项单元/集成测试 + 2 项文档测试通过**。
-- 构建产物：Windows `dist/lilac.exe` 31,316,480 字节（29.87 MiB，便携 zip 13,133,813 字节 / 12.5 MiB，SHA-256 `cf465059cf4edda33ab523b50bf32c5471cd61d11155311ff91621e41df36023`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 39（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22（另 1 文档测试）、`lilac` 应用模型与同步记录 9、`lilac-mem` 13、`lilac-integrity` 8，共 **186 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 31,320,064 字节（29.87 MiB，便携 zip 13,136,962 字节 / 12.5 MiB，SHA-256 `2ccff9f6ea73a9305bbd903323c849fb67eeb995fb43982d59bb300751cc0ffb`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
 - SFTP 新功能实测（真实 OpenSSH + Xvfb）：全选 / Ctrl 多选并批量上传；开启同步浏览后本地进入 `testdir` 远端自动跟随 `/home/lilac/testdir`；上传覆盖前备份远端旧内容、下载覆盖前备份本地旧内容（备份文件内容与索引核对一致）；点击标题栏「同步记录」打开独立窗口，恢复本地旧文件与远端旧文件均成功写回，记录状态变为「已恢复」。
-- 用户态内存安全实测：`DynamicSecret` 分片/密钥份额空闲不可访问、访问阈值轮转、分片篡改 AEAD 失败、并发与 panic fail-closed、`GuardedPage` 保护切换测试通过；运行时 `mprotect` 篡改自身 `.text` 一个字节即被 `image-text` 哈希检出，恢复后通过；`strace -f` 跟踪下 `verify_now` 报告 `TracerPid`，`Store::open` 返回错误并阻止打开保险库；Xvfb 下首次主密码设置、解锁、等待超过 10 秒周期复检、锁定再解锁均正常。
+- 用户态内存安全实测：`DynamicSecret` 分片/密钥份额空闲不可访问、访问阈值轮转、分片篡改 AEAD 失败、并发与 panic fail-closed、`GuardedPage` 保护切换测试通过；运行时 `mprotect` 篡改自身 `.text` 一个字节即被 `image-text` 哈希检出，恢复后通过；合成 PE 重定位测试验证 DIR64/负偏移/异常重定位表处理；`strace -f` 跟踪下 `verify_now` 报告 `TracerPid`，`Store::open` 返回错误并阻止打开保险库；Xvfb 下首次主密码设置、解锁、等待超过 10 秒周期复检、锁定再解锁均正常。
 
 ## 已知限制 / 后续路线
 

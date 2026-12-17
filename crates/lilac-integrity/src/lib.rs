@@ -4,12 +4,14 @@
 //! (unlocking the vault, decrypting credentials, connecting to a host):
 //!
 //! 1. **Debugger / tracer detection**: `TracerPid` on Linux;
-//!    `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess`
-//!    (DebugPort / DebugObjectHandle / DebugFlags) and kernel debugger state on
-//!    Windows.
+//!    `IsDebuggerPresent`, `CheckRemoteDebuggerPresent` and
+//!    `NtQueryInformationProcess` (DebugPort / DebugObjectHandle / DebugFlags)
+//!    on Windows. Kernel debuggers and hypervisors are outside user-mode scope.
 //! 2. **Image text integrity**: hashes every executable section of the on-disk
 //!    binary (ELF on Linux, PE on Windows) and compares it to the pages mapped
 //!    into the running process, detecting inline hooks, patches and hot-patching.
+//!    On Windows the expected bytes are produced by applying PE base
+//!    relocations for the actual ASLR load address before hashing.
 //! 3. **Writable+executable memory scan**: flags unexpected RWX mappings and
 //!    treats an RWX mapping of Lilac's own image as fatal tampering.
 //! 4. **Loader environment check**: flags `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`
