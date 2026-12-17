@@ -92,7 +92,7 @@ Lilac 的安全加固分为两层：**当前已实现的用户态层**（`lilac-
 
 ## 5. 验证结果
 
-- 单元测试：`lilac-mem` 13 项、`lilac-integrity` 8 项全部通过（全工作区 186 项单元/集成测试 + 2 项文档测试通过）。
+- 单元测试：`lilac-mem` 13 项、`lilac-integrity` 8 项全部通过（全工作区 187 项单元/集成测试 + 2 项文档测试通过）。
   - 覆盖：`DynamicSecret` 空/短/长/Unicode 数据往返；空闲分片与密钥份额不可访问；访问阈值触发代数递增与轮转；手动轮转；分片篡改触发 AEAD 失败；并发访问串行化；panic 后 Mutex 中毒 fail-closed；`GuardedPage` 保护切换与随机非连续地址；`harden_process` 禁用 core dump 与 `PR_GET_DUMPABLE == 0`。
   - `lilac-integrity`：正常进程全部检查通过且代码段摘要存在；运行时用 `mprotect` 篡改自身 `.text` 一个字节后 `image-text` 检出哈希不匹配，恢复后再次通过；合成 PE 测试验证 `DIR64` 正/负加载偏移重定位、原磁盘字节不被修改及异常重定位表拒绝；致命/告警汇总逻辑测试。
 - 调试器检测实测：`strace -f cargo test -p lilac-integrity ...` 下，`verify_now()` 明确报告 `debugger：检测到调试器或跟踪：TracerPid=<pid>` 并使测试失败（符合预期）。
@@ -100,7 +100,8 @@ Lilac 的安全加固分为两层：**当前已实现的用户态层**（`lilac-
 - Xvfb + lavapipe 真实 GUI 实测：
   - 全新数据目录首次启动 → 设置主密码 → 进入欢迎页（校验通过）；
   - 停留超过 10 秒收到周期扫描，无错误 Toast、保持解锁；
-  - 点击标题栏锁定 → 输入主密码解锁成功（全新完整性校验 + DynamicSecret DEK 加载正常）。
+  - 点击标题栏锁定 → 输入主密码解锁成功（全新完整性校验 + DynamicSecret DEK 加载正常）；
+  - 未设置主密码的解锁态点击锁定 → 弹出「设置主密码并锁定」→ 启用后立即锁定 → 用新主密码解锁成功；取消对话框保持解锁；无主密码且被强制锁定/重启锁定到无主密码状态时，只显示系统钥匙串解锁入口或明确的无解锁方式提示，不再要求输入不存在的主密码。
 - Windows 交叉编译检查：`cargo check --target x86_64-pc-windows-gnu` 全工作区通过（包含新增 `lilac-mem` / `lilac-integrity` 的 Windows FFI 分支；PE 重定位修复后重新构建 release exe；Windows 真机行为仍需后续测试）。
 
 ## 6. 后续路线（尚未实现）

@@ -37,7 +37,7 @@
 **本地加密保险库（`lilac-vault`）**
 - `vault.db`（SQLite）存主机/分组/凭据/转发规则/known_hosts/设置；秘密逐字段加密。
 - 信封加密：随机 256-bit DEK；OS 钥匙串（Windows Credential Manager / macOS Keychain / Linux Secret Service）或主密码（Argon2id m=64MiB t=3 p=1）+ XChaCha20-Poly1305 包裹；每个秘密独立随机 24B nonce + AAD 绑定字段。
-- 首次运行在无钥匙串环境（如无头 Linux）进入「设置主密码」页；支持手动锁定（`Vault::lock` 丢弃动态秘密内存并擦除 DEK 全部分片，解锁态每 10 秒完整性扫描失败时也会自动锁定）；忘记主密码不可恢复（界面已明示）。
+- 首次运行在无钥匙串环境（如无头 Linux）进入「设置主密码」页；支持手动锁定（`Vault::lock` 丢弃动态秘密内存并擦除 DEK 全部分片，解锁态每 10 秒完整性扫描失败时也会自动锁定）。若尚未设置主密码，点击锁定会先要求设置主密码并立即锁定，取消则保持解锁；忘记主密码不可恢复（界面已明示）。
 
 **用户态内存安全（`lilac-mem` / `lilac-integrity`）**
 - **动态秘密内存**：保险库 DEK 存于 `DynamicSecret`——XChaCha20-Poly1305 加密后拆成 3 个随机独立 guarded page 分片，密钥再以 XOR 拆成 2 个独立 guarded page 份额；页前后随机守卫页、`mlock`/`VirtualLock` 锁页、Linux `MADV_DONTDUMP`/`MADV_WIPEONFORK`，空闲时全部 `PROT_NONE`/`PAGE_NOACCESS`；读取时仅在临时 guarded scratch 页短暂解密并立即擦除；每 16 次访问或 30 秒自动轮换密钥/nonce 到新随机页并擦除旧页；任一分片被改触发 AEAD 校验失败；`Debug` 脱敏、panic 中毒 fail-closed。
@@ -91,7 +91,7 @@ crates/lilac-ssh/             SSH 核心：路线/代理/跳板、认证、known
 crates/lilac-sftp/            SFTP 引擎：分块流水线、并行、续传 journal、队列（40 测试）
 crates/lilac-vault/           加密保险库：SQLite + Argon2id/XChaCha20-Poly1305 + 钥匙串（14 测试）
 crates/lilac-term/            终端内核：alacritty_terminal、Kitty 键盘、鼠标、选择、搜索、OSC 52（19 测试）
-crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、IME、搜索条（22 测试）
+crates/lilac-terminal-view/   GPUI 终端视图：自绘、输入、剪贴板、IME、搜索条（23 测试）
 crates/lilac-import/          PuTTY / WinSCP / OpenSSH / PPK 导入（16 测试）
 crates/lilac-mem/             用户态动态秘密内存：guard page、锁页、加密分片与自动轮转（13 测试）
 crates/lilac-integrity/       用户态完整性校验：调试器、代码段哈希（PE 重定位感知）、RWX 扫描与门禁（8 测试）
@@ -102,8 +102,8 @@ dev/                          本地 sshd 联调脚本
 
 ## 已验证
 
-- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 39（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 22（另 1 文档测试）、`lilac` 应用模型与同步记录 9、`lilac-mem` 13、`lilac-integrity` 8，共 **186 项单元/集成测试 + 2 项文档测试通过**。
-- 构建产物：Windows `dist/lilac.exe` 31,320,064 字节（29.87 MiB，便携 zip 13,136,962 字节 / 12.5 MiB，SHA-256 `2ccff9f6ea73a9305bbd903323c849fb67eeb995fb43982d59bb300751cc0ffb`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
+- 单元/集成测试：`lilac-ssh` 46、`lilac-sftp` 39（另 1 文档测试，含真实 OpenSSH `sftp-server`）、`lilac-term` 19、`lilac-vault` 14、`lilac-import` 16、`lilac-terminal-view` 23（另 1 文档测试）、`lilac` 应用模型与同步记录 9、`lilac-mem` 13、`lilac-integrity` 8，共 **187 项单元/集成测试 + 2 项文档测试通过**。
+- 构建产物：Windows `dist/lilac.exe` 31,354,368 字节（29.90 MiB，便携 zip 13,147,647 字节 / 12.54 MiB，SHA-256 `48a0db538131c051cdafc4d53e267d3a07356d2315eee39d0b02ec0bcc03fb21`）；Linux release 49.4 MB（便携 tar.gz 20 MB）。
 - 核心 crate 均通过 `cargo check --target x86_64-pc-windows-gnu`；完整应用在 Linux 上交叉编译出 Windows x64 GUI 可执行文件（PE32+，仅依赖系统 DLL，内含 D3D11 shader、图标与清单）。
 - 真实 OpenSSH 端到端：密钥/密码登录、SOCKS5 上游代理（`ssh -D`）、跳板链、交互 shell、exec；3 MiB 文件经 SFTP 上传/下载字节一致（协商 `posix-rename`/`fsync`/limits 扩展）。
 - 应用界面（Xvfb + lavapipe）：首次主密码设置 → 解锁；快速连接 → 密码对话框 → 主机密钥确认 → 真实终端交互；一键「打开 SFTP」→ 真实双栏列目录 → 选择文件上传成功并出现在远端与队列。
