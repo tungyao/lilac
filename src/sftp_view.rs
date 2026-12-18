@@ -887,6 +887,12 @@ enum SftpDialog {
         /// (名称, 是否为目录)
         items: Vec<(String, bool)>,
     },
+    /// 打包上传前确认：远端目录已有同名条目，解压将覆盖。
+    PackOverwrite {
+        sources: Vec<PathBuf>,
+        remote_dir: String,
+        conflicts: Vec<String>,
+    },
     /// 加入书签时输入名称（路径已确定）。
     BookmarkName {
         side: PaneSide,
@@ -895,6 +901,13 @@ enum SftpDialog {
         error: Option<String>,
     },
     Checksum(ChecksumDialogState),
+}
+
+/// 打包上传进行中任务的展示状态（阶段文案 + 打包百分比）。
+#[derive(Clone, Debug)]
+struct PackJobUi {
+    message: String,
+    percent: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -1062,6 +1075,8 @@ pub struct SftpView {
     bookmark_panel: Option<PaneSide>,
     /// 连接建立后待跳转的远程书签路径（命令面板冷启动跳转时排队）。
     pending_remote_jump: Option<String>,
+    /// 进行中的打包上传任务（job_id -> 展示状态；面板横幅展示其中一个）。
+    pack_jobs: HashMap<u64, PackJobUi>,
 }
 
 impl EventEmitter<SftpViewEvent> for SftpView {}
@@ -1443,6 +1458,7 @@ impl SftpView {
             bookmarks: Vec::new(),
             bookmark_panel: None,
             pending_remote_jump: None,
+            pack_jobs: HashMap::new(),
         }
     }
 
@@ -1963,6 +1979,31 @@ impl SftpView {
                         Err(err) => {
                             self.emit_toast(ToastKind::Error, "同步失败", err, cx);
                         }
+                    }
+                }
+            }
+            SftpWorkerEvent::PackProgress {
+                job_id,
+                message,
+                percent,
+            } => {
+                if let Some(job) = self.pack_jobs.get_mut(&job_id) {
+                    job.message = message;
+                    job.percent = percent;
+                }
+            }
+            SftpWorkerEvent::PackFinished { job_id, result } => {
+                self.pack_jobs.remove(&job_id);
+                match result {
+                    Ok(message) => {
+                        self.emit_toast(ToastKind::Success, "打包上传完成", message, cx);
+                        if self.real_connected {
+                            let path = self.remote.cwd.clone();
+                            self.send_worker(SftpWorkerCommand::ListDir { path });
+                        }
+                    }
+                    Err(err) => {
+                        self.emit_toast(ToastKind::Error, "打包上传失败", err, cx);
                     }
                 }
             }
@@ -3574,6 +3615,13 @@ impl SftpView {
                     cx,
                 );
             }
+            SftpDialog::PackOverwrite {
+                sources,
+                remote_dir,
+                conflicts: _,
+            } => {
+                self.begin_pack_upload(sources, remote_dir, cx);
+            }
             SftpDialog::Checksum(_) => {
                 cx.notify();
                 return;
@@ -3700,6 +3748,110 @@ impl SftpView {
     }
 
     // ------------------------------------------------------------ 传输
+
+    /// 右键「打包上传」：本地选中多项/文件夹打包成单个 tar.gz 上传后在远端解压。
+    fn start_pack_upload(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.emit_toast(
+                ToastKind::Info,
+                "打包上传",
+                "演示会话不支持打包上传，请连接真实主机。",
+                cx,
+            );
+            return;
+        }
+        if !self.real_connected {
+            self.emit_toast(
+                ToastKind::Warning,
+                "打包上传",
+                "SFTP 尚未连接，无法打包上传。",
+                cx,
+            );
+            return;
+        }
+        let local_cwd = self.local.cwd.clone();
+        let rows = self.local.selected_rows();
+        if rows.is_empty() {
+            self.emit_toast(
+                ToastKind::Info,
+                "打包上传",
+                "请先选择本地文件或文件夹。",
+                cx,
+            );
+            return;
+        }
+        let sources: Vec<PathBuf> = rows
+            .iter()
+            .map(|(_, row)| Path::new(&local_cwd).join(&row.name))
+            .collect();
+        let top_names: Vec<String> = rows.iter().map(|(_, row)| row.name.clone()).collect();
+        let remote_dir = self.remote.cwd.clone();
+        let conflicts: Vec<String> = top_names
+            .iter()
+            .filter(|name| self.remote.entries.iter().any(|e| &e.name == *name))
+            .cloned()
+            .collect();
+        if conflicts.is_empty() {
+            self.begin_pack_upload(sources, remote_dir, cx);
+        } else {
+            self.dialog = Some(SftpDialog::PackOverwrite {
+                sources,
+                remote_dir,
+                conflicts,
+            });
+            cx.notify();
+        }
+    }
+
+    fn begin_pack_upload(
+        &mut self,
+        sources: Vec<PathBuf>,
+        remote_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.real_connected {
+            self.emit_toast(
+                ToastKind::Warning,
+                "打包上传",
+                "SFTP 尚未连接，无法打包上传。",
+                cx,
+            );
+            return;
+        }
+        let job_id = next_editor_request_id();
+        let suffix: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
+        let archive_name = format!("lilac-pack-{suffix}.tar.gz");
+        let top_names: Vec<String> = sources
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        self.pack_jobs.insert(
+            job_id,
+            PackJobUi {
+                message: "正在本地打包…".into(),
+                percent: Some(0),
+            },
+        );
+        self.send_worker(SftpWorkerCommand::PackUpload {
+            job_id,
+            sources,
+            remote_dir,
+            archive_name,
+            top_names,
+        });
+        self.emit_toast(
+            ToastKind::Info,
+            "打包上传已开始",
+            "本地打包完成后将自动上传、校验并在远端解压。进度见右侧面板顶部。",
+            cx,
+        );
+        cx.notify();
+    }
 
     fn start_upload(&mut self, cx: &mut Context<Self>) {
         let local_cwd = self.local.cwd.clone();
@@ -4585,6 +4737,32 @@ impl SftpView {
                 });
             rows.push(banner.into_any_element());
         }
+        // 打包上传进行中横幅（远端面板顶部，显示当前阶段/打包百分比）。
+        if side == PaneSide::Remote && !self.pack_jobs.is_empty() {
+            if let Some(job) = self.pack_jobs.values().next() {
+                let text = match job.percent {
+                    Some(p) if p < 100 => format!("打包上传：{} {}%", job.message, p),
+                    _ => format!("打包上传：{}", job.message),
+                };
+                rows.push(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .mx(px(12.))
+                        .mt(px(12.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(theme.primary.opacity(0.1))
+                        .text_color(theme.primary)
+                        .text_size(px(12.))
+                        .child(icon(IconName::FileArchive, 14., theme.primary))
+                        .child(div().flex_1().min_w_0().child(text))
+                        .into_any_element(),
+                );
+            }
+        }
         // 上级目录 `..` 行：固定在文件行最上方（不受排序与「显示隐藏文件」开关影响），
         // 与普通目录行一致——单击无效、双击才返回上一层（复用工具栏「上级」按钮的
         // go_up，含同步浏览跟随），避免误触；根目录无上一层时不显示，
@@ -5228,6 +5406,23 @@ impl SftpView {
                             this.start_upload(cx);
                         })),
                     );
+                    let pack_eligible = rows.len() >= 2 || rows.iter().any(|(_, row)| row.is_dir);
+                    if pack_eligible && !self.demo && self.real_connected {
+                        card = card.child(
+                            sftp_context_item(
+                                "sftp-ctx-pack-upload",
+                                "打包上传",
+                                IconName::FileArchive,
+                                false,
+                                None,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.start_pack_upload(cx);
+                            })),
+                        );
+                    }
                 }
                 PaneSide::Remote => {
                     card = card.child(
@@ -5881,6 +6076,7 @@ impl SftpView {
                 format!("{} · {}", S::RENAME_TITLE, side_label(*side))
             }
             SftpDialog::Delete { .. } => S::DELETE_TITLE.to_string(),
+            SftpDialog::PackOverwrite { .. } => "打包上传 · 覆盖确认".to_string(),
             SftpDialog::BookmarkName { side, .. } => {
                 format!("{} · {}", S::BOOKMARK_NAME_TITLE, side_label(*side))
             }
@@ -5943,6 +6139,30 @@ impl SftpView {
                     )
                     .into_any_element()
             }
+            SftpDialog::PackOverwrite { conflicts, .. } => {
+                let shown: Vec<String> = conflicts.iter().take(5).cloned().collect();
+                let mut text = shown.join("、");
+                if conflicts.len() > 5 {
+                    text.push_str(" 等");
+                }
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .text_color(theme.foreground)
+                    .child(format!(
+                        "远端目录已存在同名条目（{text}），解压将覆盖这些内容。确定继续吗？"
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "打包上传不可撤销地替换远端同名文件/文件夹内容，建议先确认无误。",
+                            ),
+                    )
+                    .into_any_element()
+            }
             SftpDialog::BookmarkName {
                 input, path, error, ..
             } => {
@@ -5992,6 +6212,7 @@ impl SftpView {
             SftpDialog::NewFolder { .. } => (S::CREATE, false),
             SftpDialog::Rename { .. } => (S::CONFIRM, false),
             SftpDialog::BookmarkName { .. } => (S::CONFIRM, false),
+            SftpDialog::PackOverwrite { .. } => ("覆盖并打包上传", false),
             SftpDialog::Checksum(_) => unreachable!("checksum dialog handled above"),
         };
         let confirm_btn = if is_delete {

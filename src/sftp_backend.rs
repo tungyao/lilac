@@ -92,6 +92,16 @@ pub enum SftpWorkerCommand {
         request_id: u64,
         path: String,
     },
+    /// 打包上传：本地把选中项打成 tar.gz，单个文件走现有传输管线上传，
+    /// 校验一致后在远端当前目录解压并删除压缩包。`job_id` 与进度/完成事件配对。
+    PackUpload {
+        job_id: u64,
+        sources: Vec<PathBuf>,
+        remote_dir: String,
+        archive_name: String,
+        /// 解压后位于远端目录下的顶层条目名（解压成功与否的落点校验用）。
+        top_names: Vec<String>,
+    },
     /// 把编辑后的文本写回远端文件（可选先备份将被覆盖的旧文件）。
     WriteTextFile {
         request_id: u64,
@@ -231,6 +241,17 @@ pub enum SftpWorkerEvent {
         request_id: u64,
         path: String,
         result: Result<(), String>,
+    },
+    /// 打包上传进度（阶段文案；`percent` 仅本地打包阶段有）。
+    PackProgress {
+        job_id: u64,
+        message: String,
+        percent: Option<u32>,
+    },
+    /// 打包上传结束：`Ok` 为完成统计文案，`Err` 为失败原因（远端压缩包去留见文案）。
+    PackFinished {
+        job_id: u64,
+        result: Result<String, String>,
     },
     /// 本地临时文件被外部编辑器修改（由 SftpView 的监听线程投递），需写回远端。
     ExternalFileEdited {
@@ -1769,6 +1790,403 @@ async fn checksum_remote_or_fallback(
     (ChecksumMethod::SftpStream, results)
 }
 
+// ------------------------------------------------------------------ 打包上传
+
+/// 本地打包统计（文件数 = 普通文件 + 符号链接条目数）。
+#[derive(Clone, Copy, Debug, Default)]
+struct PackStats {
+    files: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+fn pack_entry_mode(meta: &std::fs::Metadata, is_dir: bool) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode != 0 {
+            return mode;
+        }
+    }
+    if is_dir { 0o755 } else { 0o644 }
+}
+
+fn pack_count_entries(path: &Path, count: &mut u64) -> Result<(), String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || ft.is_file() {
+        *count += 1;
+        return Ok(());
+    }
+    if ft.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .map_err(|e| format!("无法读取目录 {}：{e}", path.display()))?
+            .flatten()
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            pack_count_entries(&entry.path(), count)?;
+        }
+    }
+    Ok(())
+}
+
+fn pack_report_progress(stats: &PackStats, total_files: u64, on_progress: &mut dyn FnMut(u32)) {
+    if total_files > 0 {
+        on_progress(((stats.files.saturating_mul(100)) / total_files) as u32);
+    }
+}
+
+/// 递归写入一个条目（文件/目录/符号链接；空目录保留，符号链接原样存链不跟随）。
+fn pack_append_recursive(
+    builder: &mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>,
+    path: &Path,
+    entry_name: &str,
+    stats: &mut PackStats,
+    total_files: u64,
+    on_progress: &mut dyn FnMut(u32),
+) -> Result<(), String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
+    let ft = meta.file_type();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if ft.is_symlink() {
+        let target = std::fs::read_link(path)
+            .map_err(|e| format!("无法读取符号链接 {}：{e}", path.display()))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_mtime(mtime);
+        header
+            .set_link_name(&target)
+            .map_err(|e| format!("符号链接目标无效 {}：{e}", path.display()))?;
+        // 路径（含超长名）由 append_data 通过 GNU 长名条目处理，不要手动 set_path。
+        builder
+            .append_data(&mut header, entry_name, std::io::empty())
+            .map_err(|e| format!("写入压缩包失败：{e}"))?;
+        stats.files += 1;
+        pack_report_progress(stats, total_files, on_progress);
+        return Ok(());
+    }
+    if ft.is_dir() {
+        let dir_entry = format!("{entry_name}/");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(pack_entry_mode(&meta, true));
+        header.set_mtime(mtime);
+        builder
+            .append_data(&mut header, &dir_entry, std::io::empty())
+            .map_err(|e| format!("写入压缩包失败：{e}"))?;
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .map_err(|e| format!("无法读取目录 {}：{e}", path.display()))?
+            .flatten()
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let child_name = format!("{entry_name}/{}", entry.file_name().to_string_lossy());
+            pack_append_recursive(
+                builder,
+                &entry.path(),
+                &child_name,
+                stats,
+                total_files,
+                on_progress,
+            )?;
+        }
+        return Ok(());
+    }
+    if ft.is_file() {
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("无法打开 {}：{e}", path.display()))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(meta.len());
+        header.set_mode(pack_entry_mode(&meta, false));
+        header.set_mtime(mtime);
+        builder
+            .append_data(&mut header, entry_name, &mut file)
+            .map_err(|e| format!("写入压缩包失败：{e}"))?;
+        stats.files += 1;
+        stats.bytes_in += meta.len();
+        pack_report_progress(stats, total_files, on_progress);
+        return Ok(());
+    }
+    Err(format!("不支持打包的条目类型：{}", path.display()))
+}
+
+/// 把多个本地选中项打成 tar.gz（gzip 快速档）。条目名 = 各选中项文件名起的相对路径。
+fn pack_selection(
+    sources: &[PathBuf],
+    archive_path: &Path,
+    on_progress: &mut dyn FnMut(u32),
+) -> Result<PackStats, String> {
+    let mut total_files = 0u64;
+    for src in sources {
+        pack_count_entries(src, &mut total_files)?;
+    }
+    if total_files == 0 {
+        return Err("所选内容为空，没有可打包的文件。".into());
+    }
+    if let Some(parent) = archive_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建临时目录 {}：{e}", parent.display()))?;
+    }
+    let file = std::fs::File::create(archive_path)
+        .map_err(|e| format!("无法创建压缩包 {}：{e}", archive_path.display()))?;
+    let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    let mut stats = PackStats::default();
+    for src in sources {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err(format!("无效的本地路径：{}", src.display()));
+        }
+        pack_append_recursive(
+            &mut builder,
+            src,
+            &name,
+            &mut stats,
+            total_files,
+            on_progress,
+        )?;
+    }
+    builder.finish().map_err(|e| format!("打包失败：{e}"))?;
+    let encoder = builder.into_inner().map_err(|e| format!("打包失败：{e}"))?;
+    encoder.finish().map_err(|e| format!("打包失败：{e}"))?;
+    stats.bytes_out = std::fs::metadata(archive_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    Ok(stats)
+}
+
+fn posix_unpack_command(archive: &str, dir: &str) -> String {
+    format!("tar -xzf {} -C {}", shell_quote(archive), shell_quote(dir))
+}
+
+fn windows_unpack_script(archive: &str, dir: &str) -> String {
+    format!(
+        "tar.exe -xzf {} -C {}",
+        ps_quote(&windows_sftp_path(archive)),
+        ps_quote(&windows_sftp_path(dir))
+    )
+}
+
+/// 在远端解压压缩包到目标目录；失败时压缩包保留并给出原因。
+async fn unpack_archive_remote(
+    conn: &Connection,
+    client: &Arc<SftpClient>,
+    remote_archive: &str,
+    remote_dir: &str,
+    top_names: &[String],
+) -> Result<(), String> {
+    let (output, is_windows) = if probe_powershell_hash(conn).await {
+        let script = windows_unpack_script(remote_archive, remote_dir);
+        (conn.execute(&powershell_command(&script)).await, true)
+    } else {
+        (
+            conn.execute(&posix_unpack_command(remote_archive, remote_dir))
+                .await,
+            false,
+        )
+    };
+    let output = output
+        .map_err(|e| format!("远端解压命令执行失败：{e}。压缩包保留在 {remote_archive}。"))?;
+    if output.success() {
+        return Ok(());
+    }
+    // 部分服务器不报告 exit-status：以顶层条目是否落盘为准。
+    if output.exit_status.is_none() {
+        for top in top_names {
+            let marker = join_remote_dir(remote_dir, top);
+            if client.symlink_metadata(&marker).await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr.trim().is_empty() {
+        format!("退出码 {:?}", output.exit_status)
+    } else {
+        stderr.trim().chars().take(300).collect()
+    };
+    let tool_hint = if is_windows {
+        "（远端需有 tar.exe）"
+    } else {
+        "（远端需安装 tar 与 gzip）"
+    };
+    Err(format!(
+        "远端解压失败{tool_hint}：{detail}。压缩包保留在 {remote_archive}，可手动解压。"
+    ))
+}
+
+/// 打包上传编排（独立任务）：本地打包 → 现有传输管线上传 → 两端 SHA-256 校验 →
+/// 远端解压 → 清理两端压缩包。本地临时目录必删；远端压缩包仅在解压成功后删除。
+async fn run_pack_upload(
+    job_id: u64,
+    sources: Vec<PathBuf>,
+    remote_dir: String,
+    archive_name: String,
+    top_names: Vec<String>,
+    conn: Option<Arc<Connection>>,
+    client: Arc<SftpClient>,
+    manager: TransferManager,
+    event_tx: UnboundedSender<SftpWorkerEvent>,
+) {
+    let temp_dir = std::env::temp_dir().join(format!("lilac-pack-{job_id}"));
+    let archive_local = temp_dir.join(&archive_name);
+    let remote_archive = join_remote_dir(&remote_dir, &archive_name);
+
+    let send_progress = |message: &str, percent: Option<u32>| {
+        let _ = event_tx.send(SftpWorkerEvent::PackProgress {
+            job_id,
+            message: message.to_string(),
+            percent,
+        });
+    };
+    let send_finished = |result: Result<String, String>| {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = event_tx.send(SftpWorkerEvent::PackFinished { job_id, result });
+    };
+
+    send_progress("正在本地打包…", Some(0));
+    let pack_result = {
+        let progress_tx = event_tx.clone();
+        let archive_local = archive_local.clone();
+        let sources = sources.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut last_pct: i32 = -1;
+            pack_selection(&sources, &archive_local, &mut |pct| {
+                if pct as i32 != last_pct {
+                    last_pct = pct as i32;
+                    let _ = progress_tx.send(SftpWorkerEvent::PackProgress {
+                        job_id,
+                        message: "正在本地打包…".into(),
+                        percent: Some(pct),
+                    });
+                }
+            })
+        })
+        .await
+    };
+    let stats = match pack_result {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(err)) => {
+            send_finished(Err(err));
+            return;
+        }
+        Err(err) => {
+            send_finished(Err(format!("打包任务执行失败：{err}")));
+            return;
+        }
+    };
+
+    send_progress("正在上传压缩包…", None);
+    let mut rx = manager.subscribe();
+    let request = TransferRequest::upload([archive_local.clone()], remote_dir.clone())
+        .with_conflict_policy(ConflictPolicy::Overwrite);
+    let batch_id = match manager.enqueue(request) {
+        Ok(id) => id,
+        Err(err) => {
+            send_finished(Err(format!("压缩包上传入队失败：{err}")));
+            return;
+        }
+    };
+    let upload_outcome: Result<(), String> = loop {
+        match rx.recv().await {
+            Ok(TransferEvent::BatchFinished { id, result }) if id == batch_id => {
+                if result.cancelled {
+                    break Err("压缩包上传已取消。".into());
+                }
+                if result.is_success() {
+                    break Ok(());
+                }
+                break Err(format!(
+                    "压缩包上传失败：{} 个文件未完成。",
+                    result.files_failed
+                ));
+            }
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                break Err("传输队列已关闭。".into());
+            }
+        }
+    };
+    if let Err(err) = upload_outcome {
+        send_finished(Err(err));
+        return;
+    }
+
+    send_progress("校验远端压缩包…", None);
+    let local_str = archive_local.to_string_lossy().into_owned();
+    let state = verify_completed_file(
+        conn.as_deref(),
+        &client,
+        TransferDirection::Upload,
+        &local_str,
+        &remote_archive,
+    )
+    .await;
+    match state {
+        VerifyState::Ok { .. } => {}
+        VerifyState::Mismatch { .. } => {
+            send_finished(Err(format!(
+                "远端压缩包校验不一致，已中止解压。压缩包保留在 {remote_archive}，请勿直接解压使用。"
+            )));
+            return;
+        }
+        VerifyState::Unavailable(reason) => {
+            send_finished(Err(format!(
+                "无法校验远端压缩包：{reason}。已中止解压，压缩包保留在 {remote_archive}，确认完整性后可手动解压。"
+            )));
+            return;
+        }
+        other => {
+            send_finished(Err(format!(
+                "无法校验远端压缩包（{}）。已中止解压，压缩包保留在 {remote_archive}。",
+                other.label()
+            )));
+            return;
+        }
+    }
+
+    send_progress("远端解压中…", None);
+    let Some(conn_ref) = conn.as_ref() else {
+        send_finished(Err(format!(
+            "无 SSH 连接，无法解压。压缩包保留在 {remote_archive}。"
+        )));
+        return;
+    };
+    if let Err(err) =
+        unpack_archive_remote(conn_ref, &client, &remote_archive, &remote_dir, &top_names).await
+    {
+        send_finished(Err(err));
+        return;
+    }
+
+    let remote_note = match client.remove_file(&remote_archive).await {
+        Ok(()) => String::new(),
+        Err(err) => format!("（远端压缩包删除失败：{err}，可手动删除 {remote_archive}）"),
+    };
+    send_finished(Ok(format!(
+        "已打包 {} 个文件（{} → {}），上传校验通过并已解压。{remote_note}",
+        stats.files,
+        crate::models::format_size(stats.bytes_in),
+        crate::models::format_size(stats.bytes_out)
+    )));
+}
+
 /// 运行 SFTP 后台工作器（在全局 Tokio 运行时中 spawn）。
 pub async fn run_sftp_worker(
     prepared: PreparedConnection,
@@ -1971,6 +2389,12 @@ pub async fn run_sftp_worker(
                                 request_id,
                                 path,
                                 result: Err("SFTP 未连接，无法读取文件。".into()),
+                            });
+                        }
+                        SftpWorkerCommand::PackUpload { job_id, .. } => {
+                            let _ = event_tx.send(SftpWorkerEvent::PackFinished {
+                                job_id,
+                                result: Err("SFTP 未连接，无法打包上传。".into()),
                             });
                         }
                         SftpWorkerCommand::SetRateLimit { bps } => {
@@ -2374,6 +2798,28 @@ pub async fn run_sftp_worker(
                             mgr.set_paused(paused);
                         }
                     }
+                    SftpWorkerCommand::PackUpload {
+                        job_id,
+                        sources,
+                        remote_dir,
+                        archive_name,
+                        top_names,
+                    } => {
+                        let Some(mgr) = manager.as_ref() else {
+                            continue;
+                        };
+                        tokio::spawn(run_pack_upload(
+                            job_id,
+                            sources,
+                            remote_dir,
+                            archive_name,
+                            top_names,
+                            conn.clone(),
+                            client_arc.clone(),
+                            mgr.clone(),
+                            event_tx.clone(),
+                        ));
+                    }
                     SftpWorkerCommand::Retry => {}
                 }
             }
@@ -2423,6 +2869,96 @@ mod tests {
         assert!(VerifyState::Ok { digest: "x".into() }.is_terminal());
         assert!(!VerifyState::Checking.is_terminal());
         assert!(!VerifyState::Pending.is_terminal());
+    }
+
+    #[test]
+    fn pack_selection_roundtrip_preserves_tree_and_links() {
+        let base = std::env::temp_dir().join(format!("lilac-pack-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::create_dir_all(proj.join("empty-dir")).unwrap();
+        std::fs::write(proj.join("a.txt"), b"hello lilac\n").unwrap();
+        std::fs::write(proj.join("sub").join("b.log"), b"line1\nline2\n").unwrap();
+        // 深层长路径（条目名 > 100 字节，依赖 GNU tar 长名扩展）。
+        let deep = proj.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccc");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.txt"), b"deep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", proj.join("link.txt")).unwrap();
+        // 顶层单文件也一并打包。
+        std::fs::write(base.join("top.txt"), b"top\n").unwrap();
+
+        let archive = base.join("bundle.tar.gz");
+        let mut last_pct = 0u32;
+        let stats = pack_selection(
+            &[proj.clone(), base.join("top.txt")],
+            &archive,
+            &mut |pct| last_pct = pct,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        assert_eq!(stats.files, 5, "a.txt/b.log/deep.txt/link.txt/top.txt");
+        #[cfg(not(unix))]
+        assert_eq!(stats.files, 4);
+        assert_eq!(last_pct, 100);
+        assert!(stats.bytes_out > 0 && stats.bytes_out < stats.bytes_in.max(1) + 4096);
+
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let file = std::fs::File::open(&archive).unwrap();
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut tar_archive = tar::Archive::new(decoder);
+        tar_archive.unpack(&out).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(out.join("proj/a.txt")).unwrap(),
+            "hello lilac\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("proj/sub/b.log")).unwrap(),
+            "line1\nline2\n"
+        );
+        assert!(out.join("proj/empty-dir").is_dir(), "空目录应保留");
+        assert_eq!(
+            std::fs::read(out.join(
+                "proj/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccc/deep.txt"
+            ))
+            .unwrap(),
+            b"deep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("top.txt")).unwrap(),
+            "top\n"
+        );
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(out.join("proj/link.txt")).unwrap();
+            assert_eq!(target, std::path::PathBuf::from("a.txt"));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_selection_rejects_empty_sources() {
+        let dir = std::env::temp_dir().join(format!("lilac-pack-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("x.tar.gz");
+        let err = pack_selection(&[dir.clone()], &archive, &mut |_| {}).unwrap_err();
+        assert!(err.contains("为空"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_commands_are_quoted() {
+        assert_eq!(
+            posix_unpack_command("/tmp/a'b.tar.gz", "/dest dir"),
+            "tar -xzf '/tmp/a'\\''b.tar.gz' -C '/dest dir'"
+        );
+        assert_eq!(
+            windows_unpack_script("/C:/Users/x/a.tar.gz", "/C:/dest"),
+            "tar.exe -xzf 'C:\\Users\\x\\a.tar.gz' -C 'C:\\dest'"
+        );
     }
 
     #[test]

@@ -92,6 +92,9 @@ lilac-terminal-view = { workspace = true }
 lilac-mem = { workspace = true }
 lilac-integrity = { workspace = true }
 tokio = { workspace = true }
+# 打包上传：本地 tar.gz 打包（纯 Rust 实现，Windows 无需依赖系统 tar.exe）。
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
