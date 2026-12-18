@@ -168,6 +168,10 @@ pub enum SftpWorkerEvent {
     },
     /// 同步记录索引发生变化（新建记录 / 恢复完成）。
     SyncRecordsChanged,
+    /// 最近一次 keepalive 往返测得的延迟（`None` = 尚未测得/本次失败/已断开）。
+    Latency {
+        latency_ms: Option<u32>,
+    },
     /// 远程恢复单个备份文件的结果。
     RecordRestoreFinished {
         record_id: String,
@@ -409,13 +413,17 @@ async fn write_remote_text(
     result
 }
 
-/// 拆除当前会话：停转发器、取消未完成传输、断开 SSH（重复调用安全）。
+/// 拆除当前会话：停转发器、停延迟探测、取消未完成传输、断开 SSH（重复调用安全）。
 async fn teardown_sftp_session(
     conn: &mut Option<Arc<Connection>>,
     client: &mut Option<Arc<SftpClient>>,
     manager: &mut Option<TransferManager>,
     forwarder_stop: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    latency_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
+    if let Some(handle) = latency_handle.take() {
+        handle.abort();
+    }
     if let Some(stop) = forwarder_stop.take() {
         let _ = stop.send(());
     }
@@ -451,6 +459,18 @@ fn operation_toast(
             Some((ToastKind::Error, error_title.to_string(), format!("{err}"))),
         ),
     }
+}
+
+/// 启动本连接的延迟探测任务（状态栏显示；会话拆除时 abort，UI 接收端关闭时自停）。
+fn spawn_sftp_latency_reporter(
+    conn: Arc<Connection>,
+    event_tx: UnboundedSender<SftpWorkerEvent>,
+) -> tokio::task::JoinHandle<()> {
+    crate::ssh_backend::spawn_latency_reporter(conn, move |latency_ms| {
+        event_tx
+            .send(SftpWorkerEvent::Latency { latency_ms })
+            .is_ok()
+    })
 }
 
 fn spawn_transfer_forwarder(
@@ -1554,11 +1574,17 @@ pub async fn run_sftp_worker(
     let mut client: Option<Arc<SftpClient>> = None;
     let mut manager: Option<TransferManager> = None;
     let mut forwarder_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut latency_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     // 首次连接（Connected 后由 UI 按当前/主目录发起 ListDir，以便重连时保目录）
     match establish(&prepared, prompts.clone(), config.clone()).await {
         Ok((connection, client_arc, home)) => {
-            conn = Some(Arc::new(connection));
+            let conn_arc = Arc::new(connection);
+            latency_handle = Some(spawn_sftp_latency_reporter(
+                conn_arc.clone(),
+                event_tx.clone(),
+            ));
+            conn = Some(conn_arc);
             client = Some(client_arc.clone());
             let mgr = TransferManager::new(client_arc.clone());
             manager = Some(mgr.clone());
@@ -1580,7 +1606,7 @@ pub async fn run_sftp_worker(
             // 使「重新连接」按钮在远端主动 close 之后始终可用。
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
                 if conn.as_ref().is_some_and(|c| c.is_closed()) {
-                    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop).await;
+                    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop, &mut latency_handle).await;
                     let _ = event_tx.send(SftpWorkerEvent::Disconnected {
                         message: DISCONNECTED_MESSAGE.into(),
                     });
@@ -1592,11 +1618,22 @@ pub async fn run_sftp_worker(
             SftpWorkerCommand::Retry => {
                 // 强制重连：无论旧会话是否已失效都先拆除，再建立新连接，
                 // 避免远端已关闭连接时重试被「已有连接」拦截而无响应。
-                teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop)
-                    .await;
+                teardown_sftp_session(
+                    &mut conn,
+                    &mut client,
+                    &mut manager,
+                    &mut forwarder_stop,
+                    &mut latency_handle,
+                )
+                .await;
                 match establish(&prepared, prompts.clone(), config.clone()).await {
                     Ok((connection, client_arc, home)) => {
-                        conn = Some(Arc::new(connection));
+                        let conn_arc = Arc::new(connection);
+                        latency_handle = Some(spawn_sftp_latency_reporter(
+                            conn_arc.clone(),
+                            event_tx.clone(),
+                        ));
+                        conn = Some(conn_arc);
                         client = Some(client_arc.clone());
                         let mgr = TransferManager::new(client_arc.clone());
                         manager = Some(mgr.clone());
@@ -1688,6 +1725,7 @@ pub async fn run_sftp_worker(
                                 &mut client,
                                 &mut manager,
                                 &mut forwarder_stop,
+                                &mut latency_handle,
                             )
                             .await;
                             let _ = event_tx.send(SftpWorkerEvent::Disconnected {
@@ -2042,7 +2080,14 @@ pub async fn run_sftp_worker(
     }
 
     // 清理：停止事件转发、取消队列并断开底层 SSH 连接
-    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop).await;
+    teardown_sftp_session(
+        &mut conn,
+        &mut client,
+        &mut manager,
+        &mut forwarder_stop,
+        &mut latency_handle,
+    )
+    .await;
 }
 
 #[cfg(test)]

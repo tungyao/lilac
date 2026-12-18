@@ -579,6 +579,36 @@ impl Connection {
         self.handle.is_closed()
     }
 
+    /// Measure a keepalive round trip to the peer (`keepalive@openssh.com`
+    /// global request with want-reply, via russh `send_ping`).
+    ///
+    /// Both a success and a failure reply count as a reply (OpenSSH answers
+    /// keepalive requests with REQUEST_FAILURE, russh resolves the ping wait
+    /// either way), so the returned duration is a true network RTT.
+    /// `Err(PingTimeout)` means no reply arrived within `timeout`;
+    /// a closed connection is reported immediately as `ChannelClosed`
+    /// (russh's `send_ping` alone would resolve `Ok` when the reply channel
+    /// is dropped on disconnect, so `is_closed` is checked on both sides).
+    pub async fn ping_rtt(&self, timeout: std::time::Duration) -> Result<std::time::Duration> {
+        if self.handle.is_closed() {
+            return Err(SshError::ChannelClosed("connection is closed".to_string()));
+        }
+        let start = std::time::Instant::now();
+        match tokio::time::timeout(timeout, self.handle.send_ping()).await {
+            Ok(Ok(())) => {
+                if self.handle.is_closed() {
+                    Err(SshError::ChannelClosed(
+                        "connection closed while waiting for ping reply".to_string(),
+                    ))
+                } else {
+                    Ok(start.elapsed())
+                }
+            }
+            Ok(Err(err)) => Err(SshError::Russh(err)),
+            Err(_) => Err(SshError::PingTimeout(timeout)),
+        }
+    }
+
     /// Disconnect the target and any jump hosts.
     pub async fn disconnect(&self) -> Result<()> {
         let mut result = Ok(());

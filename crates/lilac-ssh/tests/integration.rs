@@ -894,6 +894,46 @@ async fn auth_keyboard_interactive_ui_fallback_and_wrong_totp() {
 }
 
 #[tokio::test]
+async fn ping_rtt_measures_keepalive_round_trip() {
+    let (_dir, kh_path) = temp_known_hosts();
+    let host_key = test_host_key();
+    let policy = TestPolicy {
+        expected_user: Some("erin".into()),
+        accept_none: true,
+        ..Default::default()
+    };
+    let server = spawn_test_server(policy, host_key).await;
+    let prompts = Arc::new(TestPrompts::new(true));
+    let mut conn = Connection::connect(
+        Route::direct(server.endpoint.clone()),
+        options(&kh_path),
+        prompts.clone(),
+    )
+    .await
+    .unwrap();
+    let outcome = conn
+        .authenticate("erin", &[AuthMethod::None], prompts.clone())
+        .await
+        .unwrap();
+    assert!(outcome.success);
+
+    // The russh test server answers keepalive@openssh.com with
+    // REQUEST_FAILURE, which still completes the ping wait: a real RTT.
+    let rtt = conn.ping_rtt(Duration::from_secs(5)).await.unwrap();
+    assert!(
+        rtt < Duration::from_secs(5),
+        "ping RTT should be well below the timeout: {rtt:?}"
+    );
+    // A second ping still works (global-request FIFO not desynced).
+    let rtt2 = conn.ping_rtt(Duration::from_secs(5)).await.unwrap();
+    assert!(rtt2 < Duration::from_secs(5));
+
+    conn.disconnect().await.unwrap();
+    // After disconnect the ping must fail fast, not hang or false-succeed.
+    assert!(conn.ping_rtt(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
 async fn auth_publickey_none_and_encrypted_key_prompt() {
     let (_dir, kh_path) = temp_known_hosts();
     let host_key = test_host_key();

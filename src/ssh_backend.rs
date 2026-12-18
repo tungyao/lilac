@@ -32,6 +32,11 @@ pub enum UiEvent {
     },
     /// 共享终端引擎已写入新输出，请刷新对应 `TerminalView`。
     Output { term_id: String },
+    /// 最近一次 keepalive 往返测得的延迟（`None` = 尚未测得/本次失败/已断开）。
+    Latency {
+        term_id: String,
+        latency_ms: Option<u32>,
+    },
     PromptHostKey {
         host: String,
         port: u16,
@@ -511,6 +516,56 @@ pub fn describe_ssh_error(err: &SshError) -> String {
     }
 }
 
+/// 延迟探测间隔：每 3 秒发一次 keepalive ping（首次在连接建立后立即测）。
+pub const LATENCY_PING_INTERVAL: Duration = Duration::from_secs(3);
+/// 单次 ping 的应答超时。
+pub const LATENCY_PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `Duration` 转毫秒显示值：封顶 u32，且至少 1（本机/局域网亚毫秒往返显示为 1ms）。
+pub fn duration_to_ms(d: Duration) -> u32 {
+    (d.as_millis() as u64).clamp(1, u64::from(u32::MAX)) as u32
+}
+
+/// 周期性测量 SSH 连接 RTT 并通过回调上报（终端与 SFTP 共用）。
+///
+/// 立即测一次，之后每 [`LATENCY_PING_INTERVAL`] 测一次；失败上报 `None`。
+/// 回调返回 `false` 表示接收端已关闭（如 SFTP 标签页已销毁），立即停止；
+/// 连接关闭后上报一次 `None` 并退出。返回的 `JoinHandle` 可 abort。
+pub fn spawn_latency_reporter<C>(
+    conn: Arc<Connection>,
+    mut on_result: C,
+) -> tokio::task::JoinHandle<()>
+where
+    C: FnMut(Option<u32>) -> bool + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(LATENCY_PING_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if conn.is_closed() {
+                let _ = on_result(None);
+                break;
+            }
+            match conn.ping_rtt(LATENCY_PING_TIMEOUT).await {
+                Ok(rtt) => {
+                    if !on_result(Some(duration_to_ms(rtt))) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if !on_result(None) {
+                        break;
+                    }
+                    if conn.is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// 在 Tokio 任务中执行完整会话：连接 → 认证 → 打开 shell → 读写循环。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ssh_session(
@@ -575,6 +630,9 @@ pub async fn run_ssh_session(
         }
     }
 
+    // 认证完成后连接放入 Arc：shell 读写 loop 与延迟探测任务共用同一连接。
+    let conn = Arc::new(conn);
+
     send_status(TerminalStatus::Connecting);
     let mut shell = match conn.open_shell(initial_cols, initial_rows, None).await {
         Ok(shell) => shell,
@@ -586,6 +644,20 @@ pub async fn run_ssh_session(
     };
 
     send_status(TerminalStatus::Connected);
+
+    // 状态栏/终端头部的延迟显示：周期 keepalive RTT 探测（回填 latency_ms）。
+    let latency_handle = spawn_latency_reporter(conn.clone(), {
+        let event_tx = event_tx.clone();
+        let term_id = term_id.clone();
+        move |latency_ms| {
+            event_tx
+                .send(UiEvent::Latency {
+                    term_id: term_id.clone(),
+                    latency_ms,
+                })
+                .is_ok()
+        }
+    });
 
     for command in &prepared.login_commands {
         let trimmed = command.trim();
@@ -642,10 +714,31 @@ pub async fn run_ssh_session(
         }
     }
 
+    latency_handle.abort();
     let _ = shell.close().await;
     let _ = conn.disconnect().await;
     match failure {
         Some(message) => finish(TerminalStatus::Failed(message)),
         None => finish(TerminalStatus::Closed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LATENCY_PING_INTERVAL, LATENCY_PING_TIMEOUT, duration_to_ms};
+    use std::time::Duration;
+
+    #[test]
+    fn duration_to_ms_clamps_and_floors() {
+        assert_eq!(duration_to_ms(Duration::ZERO), 1);
+        assert_eq!(duration_to_ms(Duration::from_micros(500)), 1);
+        assert_eq!(duration_to_ms(Duration::from_millis(42)), 42);
+        assert_eq!(duration_to_ms(Duration::from_secs(3600)), 3_600_000);
+        assert_eq!(
+            duration_to_ms(Duration::from_secs(u64::MAX / 1000)),
+            u32::MAX
+        );
+        assert_eq!(LATENCY_PING_TIMEOUT, Duration::from_secs(3));
+        assert!(LATENCY_PING_INTERVAL >= LATENCY_PING_TIMEOUT);
     }
 }

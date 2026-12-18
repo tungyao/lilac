@@ -194,6 +194,10 @@ pub enum SshError {
     #[error("channel closed: {0}")]
     ChannelClosed(String),
 
+    /// Keepalive ping received no reply within the allotted time.
+    #[error("ping timed out after {0:?}")]
+    PingTimeout(Duration),
+
     /// SSH agent error.
     #[error("SSH agent error: {0}")]
     Agent(String),

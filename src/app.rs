@@ -1619,6 +1619,9 @@ impl LilacApp {
                 let mut connected = None;
                 if let Some(tab) = self.terminals.iter_mut().find(|t| t.id == term_id) {
                     tab.status = status.clone();
+                    if !matches!(status, TerminalStatus::Connected) {
+                        tab.latency_ms = None;
+                    }
                     if matches!(status, TerminalStatus::Connected) {
                         connected = Some((
                             tab.title.clone(),
@@ -1636,6 +1639,21 @@ impl LilacApp {
                         format!("{title}（{target}）"),
                         cx,
                     );
+                }
+                cx.notify();
+            }
+            UiEvent::Latency {
+                term_id,
+                latency_ms,
+            } => {
+                if let Some(tab) = self.terminals.iter_mut().find(|t| t.id == term_id) {
+                    // 仅在已连接时接受数值；断开后探测器只会报 None。
+                    tab.latency_ms =
+                        if latency_ms.is_some() && tab.status != TerminalStatus::Connected {
+                            None
+                        } else {
+                            latency_ms
+                        };
                 }
                 cx.notify();
             }

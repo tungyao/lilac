@@ -615,6 +615,7 @@ impl LilacApp {
             .gap(px(2.))
             .p(px(3.))
             .mx(px(12.))
+            .mt(px(12.))
             .rounded(px(11.))
             .bg(theme.background.opacity(if dark { 0.6 } else { 0.8 }))
             .border_1()
@@ -735,50 +736,7 @@ impl LilacApp {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(34.))
-                            .rounded(px(10.))
-                            .bg(theme.primary)
-                            .shadow(soft_shadow(dark))
-                            .child(icon(IconName::Flower2, 19., theme.primary_foreground)),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.foreground)
-                                    .child(strings::APP_NAME),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(strings::APP_TAGLINE),
-                            ),
-                    )
-                    .child(div().flex_1())
-                    .child(pill(
-                        format!("v{}", strings::APP_VERSION),
-                        theme.accent,
-                        theme.accent_foreground,
-                    )),
-            )
+            // 品牌（含版本徽标）只由顶部标题栏显示，侧栏顶部不再重复。
             .child(segmented)
             .child(div().px(px(12.)).pt(px(10.)).pb(px(6.)).child(search))
             .child(div().v_flex().flex_1().min_h_0().child(panel))
@@ -2929,6 +2887,10 @@ impl LilacApp {
             }
             _ => None,
         };
+        let sftp_latency: Option<u32> = match active {
+            Some(TabKind::Sftp(ref view)) => view.read(cx).latency_ms,
+            _ => None,
+        };
         let sftp_info: Option<String> = match active {
             Some(TabKind::Sftp(view)) => {
                 let v = view.read(cx);
@@ -2974,6 +2936,7 @@ impl LilacApp {
         let latency_text = terminal_info
             .as_ref()
             .and_then(|(_, _, latency, _, _, _, _)| *latency)
+            .or(sftp_latency)
             .map(|ms| format!("延迟 {ms} ms"))
             .unwrap_or_else(|| "延迟 —".into());
         let size_text = terminal_info

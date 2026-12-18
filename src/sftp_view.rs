@@ -1000,6 +1000,8 @@ pub struct SftpView {
     worker_tx: Option<UnboundedSender<SftpWorkerCommand>>,
     real_connecting: bool,
     real_connected: bool,
+    /// 最近一次 keepalive RTT 探测（状态栏「延迟」显示；演示/未连接为 None）。
+    pub latency_ms: Option<u32>,
     /// 收到新的远端路径后，在下一次渲染时同步到路径输入框。
     pending_cwd_sync: bool,
     last_done_count: usize,
@@ -1385,6 +1387,7 @@ impl SftpView {
             worker_tx: None,
             real_connecting: false,
             real_connected: false,
+            latency_ms: None,
             pending_cwd_sync: false,
             last_done_count: 0,
             event_tx: None,
@@ -1679,6 +1682,7 @@ impl SftpView {
         }
         self.real_connecting = true;
         self.real_connected = false;
+        self.latency_ms = None;
         self.remote.error = None;
         self.remote.entries.clear();
         self.remote.clear_selection();
@@ -1705,6 +1709,7 @@ impl SftpView {
             SftpWorkerEvent::Connected { home } => {
                 self.real_connecting = false;
                 self.real_connected = true;
+                self.latency_ms = None;
                 self.remote.error = None;
                 // 首次连接回到主目录；断线重连则尽量保持离开前的目录。
                 if self.remote.cwd.is_empty() || self.remote.cwd == "/" {
@@ -1727,6 +1732,7 @@ impl SftpView {
             SftpWorkerEvent::ConnectFailed { message } => {
                 self.real_connecting = false;
                 self.real_connected = false;
+                self.latency_ms = None;
                 self.remote.entries.clear();
                 self.remote.clear_selection();
                 self.remote.error = Some(message);
@@ -1734,6 +1740,7 @@ impl SftpView {
             SftpWorkerEvent::Disconnected { message } => {
                 self.real_connecting = false;
                 self.real_connected = false;
+                self.latency_ms = None;
                 self.remote.entries.clear();
                 self.remote.clear_selection();
                 self.remote.error = Some(message.clone());
@@ -1794,6 +1801,9 @@ impl SftpView {
             }
             SftpWorkerEvent::SyncRecordsChanged => {
                 cx.emit(SftpViewEvent::SyncRecordsChanged);
+            }
+            SftpWorkerEvent::Latency { latency_ms } => {
+                self.latency_ms = latency_ms;
             }
             SftpWorkerEvent::RecordRestoreFinished {
                 record_id: _,
