@@ -383,7 +383,7 @@ impl TerminalTab {
             "whoami" => lines.push(TermLine::new(username, LineStyle::Default)),
             "hostname" => lines.push(TermLine::new(host_label, LineStyle::Default)),
             "date" => lines.push(TermLine::new(
-                format!("{} UTC", format_timestamp(now_ms())),
+                format_timestamp(now_ms()),
                 LineStyle::Default,
             )),
             "uname" => lines.push(TermLine::new(

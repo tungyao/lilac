@@ -430,20 +430,35 @@ pub fn format_eta(secs: Option<u64>) -> String {
     }
 }
 
-/// 格式化为本地时间字符串（无时区依赖的简单 UTC+8 近似不需要；使用 UTC 日期）。
+/// 格式化为**本地时间**字符串 `YYYY-MM-DD HH:MM`（入参为 epoch 毫秒或秒，沿用旧启发式）。
+///
+/// SFTP/本地文件时间戳都是绝对 epoch 秒，必须按本机时区换算后显示，
+/// 直接按 UTC 排版会比本地时间慢一个时区偏移（例如 UTC+8 差 8 小时）。
+/// 夏令时等规则由 `time` crate 的 `local_offset_at` 按该时刻判定；取不到偏移时回退 UTC。
 pub fn format_timestamp(ms: i64) -> String {
-    use std::time::{Duration, UNIX_EPOCH};
     let secs = if ms > 10_000_000_000 { ms / 1000 } else { ms };
-    let dt = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
-    let total = dt
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = total / 86_400;
-    let rem = total % 86_400;
+    format_timestamp_with_offset(secs, local_offset_secs(secs))
+}
+
+/// 某时刻的本地 UTC 偏移（秒）。失败回退 0（UTC）。
+fn local_offset_secs(secs: i64) -> i64 {
+    let odt = match time::OffsetDateTime::from_unix_timestamp(secs) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    time::UtcOffset::local_offset_at(odt)
+        .map(|o| i64::from(o.whole_seconds()))
+        .unwrap_or(0)
+}
+
+/// 带显式时区偏移的格式化（纯函数，便于跨时区断言）。
+fn format_timestamp_with_offset(secs: i64, offset_secs: i64) -> String {
+    let total = secs + offset_secs;
+    let days = total.div_euclid(86_400);
+    let rem = total.rem_euclid(86_400);
     let (h, m) = (rem / 3600, (rem % 3600) / 60);
     // Civil from days (Howard Hinnant's algorithm)
-    let z = days as i64 + 719_468;
+    let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -533,7 +548,24 @@ mod tests {
 
     #[test]
     fn timestamp_formatting() {
-        assert_eq!(format_timestamp(0), "1970-01-01 00:00");
-        assert_eq!(format_timestamp(1_700_000_000_000), "2023-11-14 22:13");
+        // 零偏移即旧的 UTC 结果（1700000000 = 2023-11-14 22:13:20 UTC）。
+        assert_eq!(format_timestamp_with_offset(0, 0), "1970-01-01 00:00");
+        assert_eq!(
+            format_timestamp_with_offset(1_700_000_000, 0),
+            "2023-11-14 22:13"
+        );
+        // UTC+8 显示为次日凌晨（此前 UTC 直排差 8 小时就是这个 bug）。
+        assert_eq!(
+            format_timestamp_with_offset(1_700_000_000, 8 * 3600),
+            "2023-11-15 06:13"
+        );
+        // 负偏移跨日前界。
+        assert_eq!(
+            format_timestamp_with_offset(0, -5 * 3600),
+            "1969-12-31 19:00"
+        );
+        // 本地时间入口在本机时区下不 panic 且非空（具体值取决于运行机时区）。
+        assert_eq!(format_timestamp(0).len(), 16);
+        assert_eq!(format_timestamp(1_700_000_000_000).len(), 16);
     }
 }

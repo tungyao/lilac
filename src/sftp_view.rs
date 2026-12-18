@@ -357,6 +357,14 @@ fn remote_parent(path: &str) -> String {
     }
 }
 
+/// 面板当前目录是否已是根（根下没有上一层，不显示 `..` 行）。
+fn pane_is_root(side: PaneSide, cwd: &str) -> bool {
+    match side {
+        PaneSide::Local => PathBuf::from(cwd).parent().is_none(),
+        PaneSide::Remote => remote_parent(cwd) == cwd,
+    }
+}
+
 fn remote_join(dir: &str, name: &str) -> String {
     let dir = normalize_remote(dir);
     if dir == "/" {
@@ -4261,6 +4269,76 @@ impl SftpView {
                 });
             rows.push(banner.into_any_element());
         }
+        // 上级目录 `..` 行：固定在文件行最上方（不受排序与「显示隐藏文件」开关影响），
+        // 单击即返回上一层（复用工具栏「上级」按钮的 go_up，含同步浏览跟随）；
+        // 根目录无上一层时不显示，远端连接中/未连接时也不显示。
+        let show_parent_row =
+            !(real_remote && (real_connecting || !real_connected)) && !pane_is_root(side, &cwd);
+        if show_parent_row {
+            let parent_hover_bg = theme.muted;
+            rows.push(
+                div()
+                    .id(format!("sftp-parent-{side_u}"))
+                    .h_flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .mx(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(parent_hover_bg))
+                    .text_size(px(12.))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_pane_context_menu(side, ev.position, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .overflow_hidden()
+                            .child(icon(IconName::Folder, 14., theme.primary))
+                            .child(
+                                div()
+                                    .text_color(theme.foreground)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .whitespace_nowrap()
+                                    .child(S::PARENT_DIR),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .child("—"),
+                    )
+                    .child(
+                        div()
+                            .w(px(128.))
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .child("—"),
+                    )
+                    .child(
+                        div()
+                            .w(px(92.))
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .child(S::UP),
+                    )
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                        this.go_up(side, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         if real_remote && real_connecting && error.is_none() {
             rows.push(
                 div()
@@ -6366,10 +6444,10 @@ impl Render for SftpView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChecksumAlgorithm, FileRow, LocalChecksumInput, PaneSort, SortColumn, SortDirection,
-        checksum_local_files, classify_editor_bytes, collect_local_folder_inputs,
-        finalize_checksum_results, remap_selection_by_name, resolve_sort_click, sort_file_rows,
-        text_language_for,
+        ChecksumAlgorithm, FileRow, LocalChecksumInput, PaneSide, PaneSort, SortColumn,
+        SortDirection, checksum_local_files, classify_editor_bytes, collect_local_folder_inputs,
+        finalize_checksum_results, pane_is_root, remap_selection_by_name, resolve_sort_click,
+        sort_file_rows, text_language_for,
     };
     use lilac_sftp::ChecksumHasher;
     use std::collections::BTreeSet;
@@ -6387,6 +6465,18 @@ mod tests {
             } else {
                 "文件".into()
             },
+        }
+    }
+
+    #[test]
+    fn pane_root_detection_hides_parent_row_at_root() {
+        assert!(pane_is_root(PaneSide::Remote, "/"));
+        assert!(!pane_is_root(PaneSide::Remote, "/home"));
+        assert!(!pane_is_root(PaneSide::Remote, "/home/lilac"));
+        #[cfg(unix)]
+        {
+            assert!(pane_is_root(PaneSide::Local, "/"));
+            assert!(!pane_is_root(PaneSide::Local, "/home/lilac"));
         }
     }
 
