@@ -19,6 +19,7 @@ pub mod dialogs;
 pub mod dialogs_extra;
 pub mod models;
 pub mod runtime;
+pub mod session;
 pub mod sftp_backend;
 pub mod sftp_view;
 pub mod ssh_backend;

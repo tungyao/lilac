@@ -67,7 +67,24 @@ pub enum SftpWorkerCommand {
     CancelAll,
     ClearFinished,
     Retry,
+    /// 读取远端文本文件到内存（内置编辑器打开，带大小/二进制/编码检查）。
+    ReadTextFile {
+        request_id: u64,
+        path: String,
+    },
+    /// 把编辑后的文本写回远端文件（可选先备份将被覆盖的旧文件）。
+    WriteTextFile {
+        request_id: u64,
+        path: String,
+        content: Vec<u8>,
+        backup: bool,
+        /// 同步记录中的本地目录标记（与上传一致，取当前本地面板目录）。
+        local_dir: PathBuf,
+    },
 }
+
+/// 内置文本编辑器允许打开的最大远端/本地文件字节数。
+pub const MAX_TEXT_FILE_BYTES: usize = 5 * 1024 * 1024;
 
 /// 一个待计算校验值的目标（文件或目录）。
 #[derive(Clone, Debug)]
@@ -153,6 +170,18 @@ pub enum SftpWorkerEvent {
         algorithm: ChecksumAlgorithm,
         method: ChecksumMethod,
         results: Vec<ChecksumFileResult>,
+    },
+    /// 内置编辑器读取远端文本完成。
+    TextLoaded {
+        request_id: u64,
+        path: String,
+        result: Result<String, String>,
+    },
+    /// 内置编辑器写回远端文本完成。
+    TextSaved {
+        request_id: u64,
+        path: String,
+        result: Result<(), String>,
     },
 }
 
@@ -284,6 +313,82 @@ async fn list_dir(
             false
         }
     }
+}
+
+/// 读取远端文本文件（编辑器用）：大小上限、二进制与 UTF-8 检查。
+async fn read_remote_text(client: &Arc<SftpClient>, path: &str) -> Result<String, String> {
+    let bytes = client
+        .read_file(path, MAX_TEXT_FILE_BYTES)
+        .await
+        .map_err(|e| format!("读取远端文件失败：{e}"))?;
+    let probe = &bytes[..bytes.len().min(8192)];
+    if probe.contains(&0) {
+        return Err("该文件包含二进制内容，无法在文本编辑器中打开。".into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "该文件不是有效的 UTF-8 文本（暂不支持 GBK 等编码）。".into())
+}
+
+/// 把编辑后的文本写回远端：可选先按同步记录规则备份将被覆盖的旧文件，
+/// 再经临时本地文件上传（与远端恢复相同的 `upload_file_from` 路径）。
+async fn write_remote_text(
+    client: &Arc<SftpClient>,
+    sync_meta: &SyncSessionMeta,
+    path: &str,
+    content: &[u8],
+    backup: bool,
+    local_dir: &Path,
+    event_tx: &UnboundedSender<SftpWorkerEvent>,
+) -> Result<(), String> {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    // 临时文件名与目标文件名一致，使上传备份按正确目标判定/备份。
+    let base = path.rsplit('/').next().unwrap_or("file.txt");
+    let temp_dir = std::env::temp_dir().join(format!("lilac-editor-save-{suffix}"));
+    let temp_local = temp_dir.join(base);
+    let cleanup = |dir: PathBuf, file: PathBuf| async move {
+        let _ = tokio::fs::remove_file(&file).await;
+        let _ = tokio::fs::remove_dir(&dir).await;
+    };
+    if tokio::fs::create_dir_all(&temp_dir).await.is_err()
+        || tokio::fs::write(&temp_local, content).await.is_err()
+    {
+        return Err("写入临时文件失败，无法保存。".into());
+    }
+    let dest_dir = match path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => path[..idx].to_string(),
+    };
+    if backup {
+        match prepare_upload_backup(
+            client,
+            sync_meta,
+            std::slice::from_ref(&temp_local),
+            &dest_dir,
+            local_dir,
+        )
+        .await
+        {
+            Ok(Some(record)) => {
+                if let Err(err) = sync_records::append_record(&sync_meta.data_dir, record) {
+                    cleanup(temp_dir.clone(), temp_local.clone()).await;
+                    return Err(format!("已取消保存：同步记录写入失败：{err}"));
+                }
+                let _ = event_tx.send(SftpWorkerEvent::SyncRecordsChanged);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                cleanup(temp_dir.clone(), temp_local.clone()).await;
+                return Err(format!("备份失败，已取消保存：{err}"));
+            }
+        }
+    }
+    let result = client
+        .upload_file_from(&temp_local, path, None)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("写回远端文件失败：{e}"));
+    cleanup(temp_dir.clone(), temp_local.clone()).await;
+    result
 }
 
 /// 拆除当前会话：停转发器、取消未完成传输、断开 SSH（重复调用安全）。
@@ -1527,6 +1632,22 @@ pub async fn run_sftp_worker(
                                 results,
                             });
                         }
+                        SftpWorkerCommand::ReadTextFile { request_id, path } => {
+                            let _ = event_tx.send(SftpWorkerEvent::TextLoaded {
+                                request_id,
+                                path,
+                                result: Err("SFTP 未连接，无法读取文件。".into()),
+                            });
+                        }
+                        SftpWorkerCommand::WriteTextFile {
+                            request_id, path, ..
+                        } => {
+                            let _ = event_tx.send(SftpWorkerEvent::TextSaved {
+                                request_id,
+                                path,
+                                result: Err("SFTP 未连接，无法保存文件。".into()),
+                            });
+                        }
                         _ => {
                             let _ = event_tx.send(SftpWorkerEvent::OperationDone {
                                 refresh_path: Some(String::new()),
@@ -1845,6 +1966,37 @@ pub async fn run_sftp_worker(
                                 method,
                                 results,
                             });
+                        });
+                    }
+                    SftpWorkerCommand::ReadTextFile { request_id, path } => {
+                        let result = read_remote_text(&client_arc, &path).await;
+                        let _ = event_tx.send(SftpWorkerEvent::TextLoaded {
+                            request_id,
+                            path,
+                            result,
+                        });
+                    }
+                    SftpWorkerCommand::WriteTextFile {
+                        request_id,
+                        path,
+                        content,
+                        backup,
+                        local_dir,
+                    } => {
+                        let result = write_remote_text(
+                            &client_arc,
+                            &sync_meta,
+                            &path,
+                            &content,
+                            backup,
+                            &local_dir,
+                            &event_tx,
+                        )
+                        .await;
+                        let _ = event_tx.send(SftpWorkerEvent::TextSaved {
+                            request_id,
+                            path,
+                            result,
                         });
                     }
                     SftpWorkerCommand::CancelBatch { id } => {

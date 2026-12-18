@@ -79,6 +79,8 @@ lilac-integrity = { path = "crates/lilac-integrity" }
 
 [dependencies]
 gpui-kit = { workspace = true }
+# 仅为启用内置编辑器的 syntect 语法高亮后端（约 200 种语言，不引入 tree-sitter 全量语法集）。
+gpui-component = { version = "1.0.0", features = ["syntect"] }
 lilac-ssh = { workspace = true }
 lilac-sftp = { workspace = true }
 lilac-vault = { workspace = true }

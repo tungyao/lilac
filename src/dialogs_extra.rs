@@ -5,6 +5,8 @@
 use crate::app::{LilacApp, SidebarTab, new_input};
 use crate::dialogs::{DialogState, modal_frame};
 use crate::models::*;
+use crate::sftp_view::SftpSessionInfo;
+use crate::ssh_backend::{PrepError, prepare_connection};
 use crate::strings::unlock as U;
 use crate::widgets::{field_box, hint_text, icon, input_shell, pill, segment_pill};
 use base64::Engine as _;
@@ -56,6 +58,14 @@ pub enum PasswordPurpose {
         title: String,
         username: String,
         host: String,
+        port: u16,
+    },
+    /// 会话恢复的快速 SFTP 标签点「重新连接」时询问密码；提交后建立 SFTP 会话
+    /// 并打开新标签（不保存到保险库）。
+    OpenSftpQuick {
+        title: String,
+        username: String,
+        address: String,
         port: u16,
     },
     /// 来自 `lilac-ssh::Prompts` 的异步询问（密码 / 私钥口令 / keyboard-interactive）。
@@ -763,6 +773,52 @@ impl LilacApp {
                 self.connect_quick_with_password(
                     &title, &username, &host, port, password, window, cx,
                 );
+            }
+            PasswordPurpose::OpenSftpQuick {
+                title,
+                username,
+                address,
+                port,
+            } => {
+                let temp =
+                    Self::make_quick_host(&title, &username, &address, port, HostAuthUi::Password);
+                match prepare_connection(
+                    &self.data_dir,
+                    &self.hosts,
+                    &self.credentials,
+                    &self.store,
+                    &temp,
+                    Some(password.as_str()),
+                    None,
+                ) {
+                    Ok(prepared) => {
+                        let info = SftpSessionInfo {
+                            host_id: None,
+                            title,
+                            address,
+                            port,
+                            username,
+                            demo: false,
+                        };
+                        self.attach_sftp_view(info, Some(prepared), window, cx);
+                    }
+                    Err(PrepError::Message(message)) => {
+                        self.add_toast(
+                            crate::toast::ToastKind::Error,
+                            "无法打开 SFTP",
+                            message,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        self.add_toast(
+                            crate::toast::ToastKind::Error,
+                            "无法打开 SFTP",
+                            "快速连接缺少必要凭据，请重新输入密码。",
+                            cx,
+                        );
+                    }
+                }
             }
             PasswordPurpose::Prompt { respond } => {
                 if let Some(tx) = respond {

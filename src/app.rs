@@ -8,7 +8,8 @@ use crate::backend::{Store, VaultInfo, resolve_data_dir};
 use crate::dialogs::*;
 use crate::dialogs_extra::*;
 use crate::models::*;
-use crate::sftp_view::{SftpSessionInfo, SftpView, SftpViewEvent};
+use crate::session::{SessionState, SessionTab, SftpSession, TerminalSession};
+use crate::sftp_view::{SftpPaneSession, SftpSessionInfo, SftpView, SftpViewEvent};
 use crate::ssh_backend::{self, PrepError, UiEvent};
 use crate::strings::{sidebar, toasts, unlock as unlock_strings, welcome};
 use crate::sync_records::{self, SyncDirection, SyncRecord, SyncSessionMeta};
@@ -74,6 +75,13 @@ pub struct SftpTarget {
     pub port: u16,
 }
 
+/// 会话恢复占位 SFTP 标签点「重新连接」后待父级处理的重连请求
+/// （需要在有 Window 的渲染路径弹出密码询问，故先暂存）。
+enum PendingSftpReconnect {
+    Saved(String),
+    Quick(SftpTarget),
+}
+
 /// 根视图实体。
 pub struct LilacApp {
     pub store: Store,
@@ -103,6 +111,9 @@ pub struct LilacApp {
     pub terminals: Vec<TerminalTab>,
     pub sftp_subs: Vec<Subscription>,
     next_tab_id: u64,
+    /// 会话恢复是否已执行（每次启动只恢复一次，解锁后触发）。
+    session_restored: bool,
+    pending_sftp_reconnect: Option<PendingSftpReconnect>,
 
     // 欢迎页快速连接
     pub quick_connect: Entity<InputState>,
@@ -263,6 +274,8 @@ impl LilacApp {
             terminals: Vec::new(),
             sftp_subs: Vec::new(),
             next_tab_id: 1,
+            session_restored: false,
+            pending_sftp_reconnect: None,
             quick_connect,
             unlock_password,
             unlock_confirm,
@@ -781,6 +794,7 @@ impl LilacApp {
         self.apply_theme_prefs(cx);
         self.refresh_vault_info(cx);
         self.focus_root(window, cx);
+        self.restore_session(window, cx);
         self.add_toast(
             ToastKind::Success,
             toasts::UNLOCKED,
@@ -816,6 +830,7 @@ impl LilacApp {
                 self.apply_theme_prefs(cx);
                 self.refresh_vault_info(cx);
                 self.focus_root(window, cx);
+                self.restore_session(window, cx);
                 self.add_toast(
                     ToastKind::Success,
                     "保险库已受保护",
@@ -1262,7 +1277,7 @@ impl LilacApp {
         self.connect_host_inner(host, password, passphrase, window, cx);
     }
 
-    fn make_quick_host(
+    pub(crate) fn make_quick_host(
         title: &str,
         username: &str,
         host: &str,
@@ -1422,6 +1437,7 @@ impl LilacApp {
             kind: TabKind::Terminal(term_id.clone()),
         });
         self.active_tab = self.tabs.len() - 1;
+        self.save_session(cx);
         self.context_menu = None;
         self.tab_menu_open = false;
 
@@ -1851,6 +1867,40 @@ impl LilacApp {
         cx.notify();
     }
 
+    fn open_sftp_quick_prompt(
+        &mut self,
+        title: &str,
+        username: &str,
+        address: &str,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = new_masked_input_app(window, cx, "输入 SSH 密码", "");
+        let focus_target = input.clone();
+        self.dialog = Some(DialogState::PasswordPrompt(PasswordPromptDialog {
+            title: "输入 SSH 密码".into(),
+            subtitle: "快速连接打开 SFTP 需要登录主机；密码仅用于本次连接，不会保存到保险库。"
+                .into(),
+            context_label: format!("打开 SFTP · {title}"),
+            target: format!("{username}@{address}:{port}"),
+            field_label: "SSH 密码".into(),
+            input,
+            remember: false,
+            show_remember: false,
+            error: None,
+            purpose: PasswordPurpose::OpenSftpQuick {
+                title: title.to_string(),
+                username: username.to_string(),
+                address: address.to_string(),
+                port,
+            },
+        }));
+        self.context_menu = None;
+        self.focus_entity_input(&focus_target, window, cx);
+        cx.notify();
+    }
+
     fn open_sftp_passphrase_prompt(
         &mut self,
         host: &HostEntry,
@@ -1980,7 +2030,7 @@ impl LilacApp {
     }
 
     /// 创建并挂载一个 SFTP 标签页；`prepared` 为 `None` 时退回临时/演示会话。
-    fn attach_sftp_view(
+    pub(crate) fn attach_sftp_view(
         &mut self,
         info: SftpSessionInfo,
         prepared: Option<ssh_backend::PreparedConnection>,
@@ -2015,7 +2065,7 @@ impl LilacApp {
         };
         let sub = cx.subscribe(
             &view,
-            |this, _view, event: &SftpViewEvent, cx| match event {
+            |this, entity, event: &SftpViewEvent, cx| match event {
                 SftpViewEvent::Toast {
                     kind,
                     title,
@@ -2025,6 +2075,12 @@ impl LilacApp {
                 }
                 SftpViewEvent::SyncRecordsChanged => {
                     this.refresh_sync_records(cx);
+                }
+                SftpViewEvent::SessionStateChanged => {
+                    this.save_session(cx);
+                }
+                SftpViewEvent::ReconnectRequested => {
+                    this.handle_sftp_reconnect_requested(entity.clone(), cx);
                 }
                 SftpViewEvent::RemoteRestoreFinished { result } => {
                     this.refresh_sync_records(cx);
@@ -2048,6 +2104,263 @@ impl LilacApp {
         self.active_tab = self.tabs.len() - 1;
         self.context_menu = None;
         self.tab_menu_open = false;
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ 会话恢复
+
+    fn build_session_state(&self, cx: &App) -> SessionState {
+        let mut tabs = Vec::new();
+        let mut active_tab = 0usize;
+        let mut restorable = 0usize;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            match &tab.kind {
+                TabKind::Terminal(term_id) => {
+                    let Some(term) = self.terminals.iter().find(|t| &t.id == term_id) else {
+                        continue;
+                    };
+                    if term.mock {
+                        continue;
+                    }
+                    if idx == self.active_tab {
+                        active_tab = restorable + 1;
+                    }
+                    restorable += 1;
+                    tabs.push(SessionTab::Terminal(TerminalSession {
+                        host_id: term.host_id.clone(),
+                        title: term.title.clone(),
+                        username: term.username.clone(),
+                        address: term.address.clone(),
+                        port: term.port,
+                        encoding: term.encoding.clone(),
+                    }));
+                }
+                TabKind::Sftp(view) => {
+                    if idx == self.active_tab {
+                        active_tab = restorable + 1;
+                    }
+                    restorable += 1;
+                    let snap = view.read(cx);
+                    tabs.push(SessionTab::Sftp(SftpSession {
+                        host_id: snap.host_id.clone(),
+                        title: snap.title.clone(),
+                        username: snap.username.clone(),
+                        address: snap.address.clone(),
+                        port: snap.port,
+                        pane: snap.session_snapshot(),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        SessionState { active_tab, tabs }
+    }
+
+    fn save_session(&self, cx: &mut Context<Self>) {
+        let state = self.build_session_state(cx);
+        crate::session::save_session(&self.data_dir, &state);
+    }
+
+    fn apply_pane_to_last_sftp(
+        &mut self,
+        pane: &SftpPaneSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = match self.tabs.last().map(|t| &t.kind) {
+            Some(TabKind::Sftp(view)) => view.clone(),
+            _ => return,
+        };
+        view.update(cx, |view, cx| view.apply_restored_state(pane, window, cx));
+    }
+
+    /// 挂载一个已创建的 SFTP 视图为新标签（连接型与恢复占位共用）。
+    fn mount_sftp_view(&mut self, view: Entity<SftpView>, cx: &mut Context<Self>) {
+        let sub = cx.subscribe(
+            &view,
+            |this, entity, event: &SftpViewEvent, cx| match event {
+                SftpViewEvent::Toast {
+                    kind,
+                    title,
+                    message,
+                } => {
+                    this.add_toast(*kind, title.clone(), message.clone(), cx);
+                }
+                SftpViewEvent::SyncRecordsChanged => {
+                    this.refresh_sync_records(cx);
+                }
+                SftpViewEvent::SessionStateChanged => {
+                    this.save_session(cx);
+                }
+                SftpViewEvent::ReconnectRequested => {
+                    this.handle_sftp_reconnect_requested(entity.clone(), cx);
+                }
+                SftpViewEvent::RemoteRestoreFinished { result } => {
+                    this.refresh_sync_records(cx);
+                    match result {
+                        Ok(()) => {
+                            this.set_sync_notice(true, "远端数据恢复完成，已写回原始位置。", cx)
+                        }
+                        Err(err) => {
+                            this.set_sync_notice(false, format!("远端数据恢复失败：{err}"), cx)
+                        }
+                    }
+                }
+            },
+        );
+        self.sftp_subs.push(sub);
+        let tab_id = self.alloc_tab_id();
+        self.tabs.push(TabEntry {
+            id: tab_id,
+            kind: TabKind::Sftp(view),
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.context_menu = None;
+        self.tab_menu_open = false;
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn handle_sftp_reconnect_requested(
+        &mut self,
+        entity: Entity<SftpView>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.tabs.iter().position(|t| match &t.kind {
+            TabKind::Sftp(v) => v.entity_id() == entity.entity_id(),
+            _ => false,
+        }) else {
+            return;
+        };
+        let (host_id, title, username, address, port) = match &self.tabs[pos].kind {
+            TabKind::Sftp(view) => {
+                let r = view.read(cx);
+                (
+                    r.host_id.clone(),
+                    r.title.clone(),
+                    r.username.clone(),
+                    r.address.clone(),
+                    r.port,
+                )
+            }
+            _ => return,
+        };
+        self.close_tab(pos, cx);
+        self.pending_sftp_reconnect = Some(if let Some(host_id) = host_id {
+            PendingSftpReconnect::Saved(host_id)
+        } else {
+            PendingSftpReconnect::Quick(SftpTarget {
+                title,
+                username,
+                address,
+                port,
+            })
+        });
+        cx.notify();
+    }
+
+    /// 解锁后恢复上次会话：已保存主机自动重连，快速连接恢复为需手动重连的标签。
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_restored {
+            return;
+        }
+        self.session_restored = true;
+        let Some(state) = crate::session::load_session(&self.data_dir) else {
+            return;
+        };
+        if state.tabs.is_empty() {
+            return;
+        }
+        let mut restored = 0usize;
+        for tab in state.tabs {
+            match tab {
+                SessionTab::Terminal(ts) => {
+                    let saved_host = ts
+                        .host_id
+                        .as_deref()
+                        .and_then(|id| self.hosts.iter().find(|h| h.id == id).cloned());
+                    if let Some(host) = saved_host {
+                        self.connect_host_now(&host, None, window, cx);
+                        restored += 1;
+                    } else {
+                        // 快速连接（或主机已删除）：恢复为已关闭标签，点「重连」走原有快速重连流程。
+                        let term_id = crate::runtime::next_id("term");
+                        let (command_tx, _rx) =
+                            tokio::sync::mpsc::unbounded_channel::<SessionCommand>();
+                        let theme = cx.theme().clone();
+                        let font_family = self.settings.terminal_font_family.clone();
+                        let font_size = self.settings.terminal_font_size;
+                        let mut terminal = TerminalTab::new_connecting(
+                            term_id.clone(),
+                            ts.host_id.clone(),
+                            ts.title.clone(),
+                            ts.title.clone(),
+                            ts.address.clone(),
+                            ts.port,
+                            ts.username.clone(),
+                            ts.encoding.clone(),
+                            false,
+                            &theme,
+                            &font_family,
+                            font_size,
+                            command_tx,
+                            cx,
+                        );
+                        terminal.status = TerminalStatus::Closed;
+                        self.terminals.push(terminal);
+                        let tab_id = self.alloc_tab_id();
+                        self.tabs.push(TabEntry {
+                            id: tab_id,
+                            kind: TabKind::Terminal(term_id),
+                        });
+                        self.active_tab = self.tabs.len() - 1;
+                        restored += 1;
+                    }
+                }
+                SessionTab::Sftp(ss) => {
+                    let saved_host = ss
+                        .host_id
+                        .as_deref()
+                        .and_then(|id| self.hosts.iter().find(|h| h.id == id).cloned());
+                    if let Some(host) = saved_host {
+                        let before = self.tabs.len();
+                        self.open_sftp_tab(Some(host.id.clone()), None, window, cx);
+                        if self.tabs.len() > before {
+                            self.apply_pane_to_last_sftp(&ss.pane, window, cx);
+                            restored += 1;
+                        }
+                    } else {
+                        let info = SftpSessionInfo {
+                            host_id: ss.host_id.clone(),
+                            title: ss.title.clone(),
+                            address: ss.address.clone(),
+                            port: ss.port,
+                            username: ss.username.clone(),
+                            demo: false,
+                        };
+                        let pane = ss.pane.clone();
+                        let view = cx
+                            .new(|cx| SftpView::new_restored_unconnected(info, &pane, window, cx));
+                        self.mount_sftp_view(view, cx);
+                        self.apply_pane_to_last_sftp(&pane, window, cx);
+                        restored += 1;
+                    }
+                }
+            }
+        }
+        if restored > 0 {
+            if state.active_tab < self.tabs.len() {
+                self.active_tab = state.active_tab;
+            }
+            self.add_toast(
+                ToastKind::Info,
+                "会话已恢复",
+                format!("已恢复 {restored} 个标签（终端 / SFTP），快速连接标签需手动重连。"),
+                cx,
+            );
+        }
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -2071,6 +2384,7 @@ impl LilacApp {
             );
             self.active_tab = 0;
         }
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -2090,6 +2404,7 @@ impl LilacApp {
             self.active_tab = self.tabs.len() - 1;
         }
         self.tab_menu_open = false;
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -2098,6 +2413,7 @@ impl LilacApp {
             self.active_tab = index;
             self.tab_menu_open = false;
             self.context_menu = None;
+            self.save_session(cx);
             cx.notify();
         }
     }
@@ -2126,6 +2442,7 @@ impl LilacApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -2738,6 +3055,24 @@ impl LilacApp {
 
 impl Render for LilacApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 会话恢复的快速 SFTP 占位标签点了「重新连接」：在此（有 Window）弹密码询问。
+        if let Some(pending) = self.pending_sftp_reconnect.take() {
+            match pending {
+                PendingSftpReconnect::Saved(host_id) => {
+                    self.open_sftp_tab(Some(host_id), None, window, cx);
+                }
+                PendingSftpReconnect::Quick(target) => {
+                    self.open_sftp_quick_prompt(
+                        &target.title,
+                        &target.username,
+                        &target.address,
+                        target.port,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
         self.render_root(window, cx)
     }
 }
