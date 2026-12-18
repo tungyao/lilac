@@ -620,6 +620,63 @@ impl SftpClient {
         }
     }
 
+    /// Read a remote file up to `max_len` bytes, stopping successfully once
+    /// the limit is reached (unlike [`Self::read_file`] which fails when the
+    /// file is larger). Used by the built-in editor to preview oversized files.
+    pub async fn read_file_prefix(&self, path: &str, max_len: usize) -> Result<Vec<u8>, SftpError> {
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let handle = self
+            .session
+            .open(path.to_string(), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|e| SftpError::from_sftp(e, Some(path)))?
+            .handle;
+        let chunk = self.effective_download_chunk.max(1) as usize;
+        let mut offset = 0u64;
+        let mut out: Vec<u8> = Vec::new();
+        let mut read_result: Result<(), SftpError> = Ok(());
+        loop {
+            if out.len() >= max_len {
+                break;
+            }
+            let remaining = max_len - out.len();
+            let len = remaining.min(chunk).min(u32::MAX as usize).max(1) as u32;
+            match self.session.read(handle.clone(), offset, len).await {
+                Ok(data) => {
+                    if data.data.is_empty() {
+                        break;
+                    }
+                    offset += data.data.len() as u64;
+                    out.extend_from_slice(&data.data);
+                }
+                Err(SftpLibError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    break;
+                }
+                Err(e) => {
+                    read_result = Err(SftpError::from_sftp(e, Some(path)));
+                    break;
+                }
+            }
+        }
+        let close_res = self
+            .session
+            .close(handle)
+            .await
+            .map_err(|e| SftpError::from_sftp(e, Some(path)));
+        match read_result {
+            Ok(()) => {
+                close_res?;
+                Ok(out)
+            }
+            Err(e) => {
+                let _ = close_res;
+                Err(e)
+            }
+        }
+    }
+
     /// Compute a streaming checksum of a remote regular file without
     /// downloading it to local disk. Reads are pipelined using the negotiated
     /// chunk size and in-flight limit, and chunks are hashed in file order.

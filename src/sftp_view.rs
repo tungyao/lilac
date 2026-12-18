@@ -8,13 +8,13 @@
 //! - 底部：传输队列（逐文件进度条、速度、ETA、取消、清除）
 
 use crate::editor_window::{
-    EditorWindowEvent, EditorWindowView, ExternalOpener, find_in_path, next_editor_request_id,
-    open_file_with,
+    EditorWindowEvent, EditorWindowView, ExternalOpener, classify_editor_bytes, find_in_path,
+    next_editor_request_id, open_file_with,
 };
 use crate::models::{format_eta, format_size, format_speed, format_timestamp_short};
 use crate::sftp_backend::{
-    ChecksumFileResult, ChecksumMethod, ChecksumTarget, MAX_TEXT_FILE_BYTES, RemoteEntryRow,
-    SftpWorkerCommand, SftpWorkerEvent,
+    ChecksumFileResult, ChecksumMethod, ChecksumTarget, EditorFileContent, MAX_TEXT_FILE_BYTES,
+    RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent,
 };
 use crate::ssh_backend::{PreparedConnection, UiEvent};
 use crate::strings::sftp as S;
@@ -213,11 +213,9 @@ fn remap_selection_by_name(
 
 // ------------------------------------------------------------ 内置文本编辑器
 
-/// 可在内置编辑器中打开的常见文本扩展名（无扩展名文件不自动进入编辑器）。
-pub(crate) fn is_editable_text_file(name: &str) -> bool {
-    text_language_for(name).is_some()
-}
-
+/// 按扩展名判定语法高亮语言；返回 None 表示走纯文本展示。
+/// 注意：这里只决定着色，所有文件（任意扩展名/无扩展名/二进制）都可由
+/// 内置编辑器打开（二进制为只读十六进制预览），见 `classify_editor_bytes`。
 pub(crate) fn text_language_for(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     let ext = match lower.rfind('.') {
@@ -252,21 +250,19 @@ pub(crate) fn text_language_for(name: &str) -> Option<&'static str> {
     })
 }
 
-/// 编辑器打开本地文件时的内容校验（远程由工作器做同样检查）。
-fn validate_text_bytes(bytes: &[u8]) -> Result<String, String> {
-    if bytes.len() > MAX_TEXT_FILE_BYTES {
-        return Err(format!(
-            "文件过大（{}），内置编辑器仅支持 {} 以内的文件。",
-            format_size(bytes.len() as u64),
-            format_size(MAX_TEXT_FILE_BYTES as u64)
-        ));
+/// 读取本地文件前缀供编辑器打开：最多 `max_len` 字节，多读 1 字节探测
+/// 是否超限（超限只返回上限内字节并标记 truncated，与远端行为一致）。
+fn read_local_prefix(path: &Path, max_len: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((max_len + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > max_len;
+    if truncated {
+        bytes.truncate(max_len);
     }
-    let probe = &bytes[..bytes.len().min(8192)];
-    if probe.contains(&0) {
-        return Err("该文件包含二进制内容，无法在文本编辑器中打开。".into());
-    }
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| "该文件不是有效的 UTF-8 文本（暂不支持 GBK 等编码）。".into())
+    Ok((bytes, truncated))
 }
 
 /// 右键「用外部编辑器打开」待处理的远端文件（读取完成后写临时文件并打开）。
@@ -2199,18 +2195,6 @@ impl SftpView {
             .collect()
     }
 
-    fn select_single(&mut self, side: PaneSide, index: usize, cx: &mut Context<Self>) {
-        self.active_side = side;
-        let pane = match side {
-            PaneSide::Local => &mut self.local,
-            PaneSide::Remote => &mut self.remote,
-        };
-        pane.selected.clear();
-        pane.selected.insert(index);
-        pane.anchor = Some(index);
-        cx.notify();
-    }
-
     /// Windows 资源管理器风格多选：单击单选，Ctrl/Cmd+单击切换，
     /// Shift+单击从锚点连选。
     fn select_row(
@@ -2280,11 +2264,9 @@ impl SftpView {
         };
         let Some(row) = row else { return };
         if !row.is_dir {
-            if is_editable_text_file(&row.name) {
-                self.open_editor_for_row(side, &row, window, cx);
-            } else {
-                self.select_single(side, index, cx);
-            }
+            // 所有文件都可通过内置编辑器打开：文本可编辑，二进制只读十六进制预览，
+            // 过大文件只读预览开头部分。
+            self.open_editor_for_row(side, &row, window, cx);
             return;
         }
         match side {
@@ -2389,23 +2371,11 @@ impl SftpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if row.size > MAX_TEXT_FILE_BYTES as u64 {
-            self.emit_toast(
-                ToastKind::Error,
-                "文件过大",
-                format!(
-                    "内置编辑器仅支持 {} 以内的文件。",
-                    format_size(MAX_TEXT_FILE_BYTES as u64)
-                ),
-                cx,
-            );
-            return;
-        }
         match side {
             PaneSide::Local => {
                 let path = Path::new(&self.local.cwd).join(&row.name);
-                let bytes = match std::fs::read(&path) {
-                    Ok(b) => b,
+                let (bytes, truncated) = match read_local_prefix(&path, MAX_TEXT_FILE_BYTES) {
+                    Ok(v) => v,
                     Err(e) => {
                         self.emit_toast(
                             ToastKind::Error,
@@ -2416,15 +2386,9 @@ impl SftpView {
                         return;
                     }
                 };
-                let content = match validate_text_bytes(&bytes) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        self.emit_toast(ToastKind::Error, "无法在编辑器中打开", e, cx);
-                        return;
-                    }
-                };
+                let plan = classify_editor_bytes(&bytes, truncated);
                 let view = cx.new(|cx| {
-                    EditorWindowView::new_local(path, row.name.clone(), content, window, cx)
+                    EditorWindowView::new_local(path, row.name.clone(), plan, window, cx)
                 });
                 self.mount_editor_window(view, &row.name, cx);
             }
@@ -2515,7 +2479,7 @@ impl SftpView {
                         ToastKind::Error,
                         "文件过大",
                         format!(
-                            "外部编辑仅支持 {} 以内的文本文件。",
+                            "外部编辑仅支持 {} 以内的文件，完整文件请先下载后再用外部编辑器打开。",
                             format_size(MAX_TEXT_FILE_BYTES as u64)
                         ),
                         cx,
@@ -2540,7 +2504,7 @@ impl SftpView {
     fn handle_external_loaded(
         &mut self,
         ext: ExternalOpen,
-        result: Result<String, String>,
+        result: Result<EditorFileContent, String>,
         cx: &mut Context<Self>,
     ) {
         let content = match result {
@@ -2550,24 +2514,31 @@ impl SftpView {
                 return;
             }
         };
+        // 被截断的前缀绝不能进入外部编辑（写回会把远端文件截短），直接放弃。
+        if content.truncated {
+            self.emit_toast(
+                ToastKind::Error,
+                "文件过大",
+                format!(
+                    "外部编辑仅支持 {} 以内的文件，完整文件请先下载后再用外部编辑器打开。",
+                    format_size(MAX_TEXT_FILE_BYTES as u64)
+                ),
+                cx,
+            );
+            return;
+        }
+        let content = content.bytes;
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let dir = std::env::temp_dir().join(format!("lilac-ext-edit-{suffix}"));
         let temp_path = dir.join(&ext.name);
-        if std::fs::create_dir_all(&dir).is_err()
-            || std::fs::write(&temp_path, content.as_bytes()).is_err()
-        {
+        if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&temp_path, &content).is_err() {
             self.emit_toast(ToastKind::Error, "打开失败", "写入临时文件失败。", cx);
             return;
         }
         // 先启动监听再打开编辑器：打开失败（如缺少 xdg-open）时用户仍可
         // 手动用其它编辑器打开该临时文件，修改同样会自动写回。
         if let Some(ev_tx) = self.event_tx.clone() {
-            watch_external_file(
-                temp_path.clone(),
-                ext.remote_path.clone(),
-                content.into_bytes(),
-                ev_tx,
-            );
+            watch_external_file(temp_path.clone(), ext.remote_path.clone(), content, ev_tx);
         }
         match open_file_with(&temp_path, ext.opener) {
             Ok(()) => {
@@ -4472,30 +4443,26 @@ impl SftpView {
                 }
             }
             if rows.len() == 1 && !rows[0].1.is_dir {
-                let is_text = is_editable_text_file(&rows[0].1.name);
-                // 远端外部打开基于文本读取：仅文本且不超过上限时提供。
-                let remote_external_ok = side == PaneSide::Local
-                    || (is_text && rows[0].1.size <= MAX_TEXT_FILE_BYTES as u64);
-                if is_text {
-                    card = card.child(
-                        sftp_context_item(
-                            "sftp-ctx-edit",
-                            "打开编辑（新窗口）",
-                            IconName::FileText,
-                            false,
-                            None,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.context_menu = None;
-                                if let Some(row) = context_selected_row(this, side) {
-                                    this.open_editor_for_row(side, &row, window, cx);
-                                }
-                            },
-                        )),
-                    );
-                }
+                // 所有文件都可在内置编辑器（新窗口）中打开；远端外部打开为
+                // 原始字节临时文件，类型不限、仅受大小上限限制。
+                let remote_external_ok =
+                    side == PaneSide::Local || rows[0].1.size <= MAX_TEXT_FILE_BYTES as u64;
+                card = card.child(
+                    sftp_context_item(
+                        "sftp-ctx-edit",
+                        "打开编辑（新窗口）",
+                        IconName::FileText,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        if let Some(row) = context_selected_row(this, side) {
+                            this.open_editor_for_row(side, &row, window, cx);
+                        }
+                    })),
+                );
                 if remote_external_ok {
                     let system_label = if side == PaneSide::Remote {
                         "下载并用系统编辑器打开"
@@ -5871,9 +5838,9 @@ impl Render for SftpView {
 mod tests {
     use super::{
         ChecksumAlgorithm, FileRow, LocalChecksumInput, PaneSort, SortColumn, SortDirection,
-        checksum_local_files, collect_local_folder_inputs, finalize_checksum_results,
-        is_editable_text_file, remap_selection_by_name, resolve_sort_click, sort_file_rows,
-        text_language_for, validate_text_bytes,
+        checksum_local_files, classify_editor_bytes, collect_local_folder_inputs,
+        finalize_checksum_results, remap_selection_by_name, resolve_sort_click, sort_file_rows,
+        text_language_for,
     };
     use lilac_sftp::ChecksumHasher;
     use std::collections::BTreeSet;
@@ -5993,34 +5960,20 @@ mod tests {
     }
 
     #[test]
-    fn editable_text_detection_language_and_validation() {
-        assert!(is_editable_text_file("notes.txt"));
-        assert!(is_editable_text_file("main.rs"));
-        assert!(is_editable_text_file("app.TOML"));
-        assert!(!is_editable_text_file("photo.png"));
-        assert!(!is_editable_text_file("archive.tar.gz"));
-        assert!(!is_editable_text_file("Makefile"));
-        assert!(!is_editable_text_file(".bashrc"));
+    fn language_detection_any_file_opens_in_editor() {
+        // 语言判定仅决定高亮着色：未知/无扩展名回退纯文本，但仍可打开编辑。
         assert_eq!(text_language_for("main.rs"), Some("rust"));
         assert_eq!(text_language_for("deploy.sh"), Some("bash"));
         assert_eq!(text_language_for("data.json"), Some("json"));
         assert_eq!(text_language_for("readme.md"), Some("markdown"));
+        assert_eq!(text_language_for("app.TOML"), Some("toml"));
         assert_eq!(text_language_for("x.bin"), None);
+        assert_eq!(text_language_for("Makefile"), None);
+        assert_eq!(text_language_for(".bashrc"), None);
 
-        assert_eq!(
-            validate_text_bytes(b"hello\nworld").unwrap(),
-            "hello\nworld"
-        );
-        assert!(
-            validate_text_bytes(&[0u8, 1, 2])
-                .unwrap_err()
-                .contains("二进制")
-        );
-        assert!(
-            validate_text_bytes(&[0xFF, 0xFE])
-                .unwrap_err()
-                .contains("UTF-8")
-        );
+        // 任意文件名的内容都经分类器决定可编辑/只读预览（详见编辑器窗口测试）。
+        assert!(classify_editor_bytes(b"hello\nworld", false).editable);
+        assert!(classify_editor_bytes(&[0x89, b'P', b'N', b'G'], false).binary);
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub enum SftpWorkerCommand {
     CancelAll,
     ClearFinished,
     Retry,
-    /// 读取远端文本文件到内存（内置编辑器打开，带大小/二进制/编码检查）。
+    /// 读取远端文件到内存供内置编辑器/外部打开（所有类型；超过上限只回前缀）。
     ReadTextFile {
         request_id: u64,
         path: String,
@@ -83,8 +83,18 @@ pub enum SftpWorkerCommand {
     },
 }
 
-/// 内置文本编辑器允许打开的最大远端/本地文件字节数。
+/// 内置编辑器可完整载入编辑的最大远端/本地文件字节数；更大的文件只载入
+/// 前缀作只读预览（二进制文件则以十六进制只读预览）。
 pub const MAX_TEXT_FILE_BYTES: usize = 5 * 1024 * 1024;
+
+/// 编辑器读取远端文件的结果：原始字节（最多 [`MAX_TEXT_FILE_BYTES`] 字节）
+/// 及是否被截断（远端文件比返回内容更大）。分类（可编辑文本/二进制预览）
+/// 由 UI 层根据字节内容判断。
+#[derive(Clone, Debug)]
+pub struct EditorFileContent {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
 
 /// 一个待计算校验值的目标（文件或目录）。
 #[derive(Clone, Debug)]
@@ -171,11 +181,11 @@ pub enum SftpWorkerEvent {
         method: ChecksumMethod,
         results: Vec<ChecksumFileResult>,
     },
-    /// 内置编辑器读取远端文本完成。
+    /// 内置编辑器读取远端文件完成（原始字节；分类由 UI 层判断）。
     TextLoaded {
         request_id: u64,
         path: String,
-        result: Result<String, String>,
+        result: Result<EditorFileContent, String>,
     },
     /// 内置编辑器写回远端文本完成。
     TextSaved {
@@ -320,18 +330,21 @@ async fn list_dir(
     }
 }
 
-/// 读取远端文本文件（编辑器用）：大小上限、二进制与 UTF-8 检查。
-async fn read_remote_text(client: &Arc<SftpClient>, path: &str) -> Result<String, String> {
-    let bytes = client
-        .read_file(path, MAX_TEXT_FILE_BYTES)
+/// 读取远端文件供编辑器打开：任意类型均可，多读 1 字节探测是否超限，
+/// 超限时只返回上限内的前缀并标记 `truncated`（由 UI 显示只读预览）。
+async fn read_remote_editor_file(
+    client: &Arc<SftpClient>,
+    path: &str,
+) -> Result<EditorFileContent, String> {
+    let mut bytes = client
+        .read_file_prefix(path, MAX_TEXT_FILE_BYTES + 1)
         .await
         .map_err(|e| format!("读取远端文件失败：{e}"))?;
-    let probe = &bytes[..bytes.len().min(8192)];
-    if probe.contains(&0) {
-        return Err("该文件包含二进制内容，无法在文本编辑器中打开。".into());
+    let truncated = bytes.len() > MAX_TEXT_FILE_BYTES;
+    if truncated {
+        bytes.truncate(MAX_TEXT_FILE_BYTES);
     }
-    String::from_utf8(bytes)
-        .map_err(|_| "该文件不是有效的 UTF-8 文本（暂不支持 GBK 等编码）。".into())
+    Ok(EditorFileContent { bytes, truncated })
 }
 
 /// 把编辑后的文本写回远端：可选先按同步记录规则备份将被覆盖的旧文件，
@@ -1974,7 +1987,7 @@ pub async fn run_sftp_worker(
                         });
                     }
                     SftpWorkerCommand::ReadTextFile { request_id, path } => {
-                        let result = read_remote_text(&client_arc, &path).await;
+                        let result = read_remote_editor_file(&client_arc, &path).await;
                         let _ = event_tx.send(SftpWorkerEvent::TextLoaded {
                             request_id,
                             path,

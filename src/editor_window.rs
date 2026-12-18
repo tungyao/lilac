@@ -4,7 +4,7 @@
 //! 保存时按「传输备份」开关先备份旧文件。
 
 use crate::models::format_size;
-use crate::sftp_backend::SftpWorkerCommand;
+use crate::sftp_backend::{EditorFileContent, SftpWorkerCommand};
 use crate::sftp_view::text_language_for;
 use crate::widgets::icon;
 use gpui_kit::assets::IconName;
@@ -39,6 +39,104 @@ pub(crate) enum EditorSource {
     Remote(String),
 }
 
+/// 二进制文件十六进制预览最多展示的字节数。
+pub(crate) const HEX_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// 编辑器打开计划：任意文件都可打开——UTF-8 文本可编辑；过大文本只读预览开头；
+/// 二进制/非 UTF-8 文件以十六进制只读预览，避免把字节当文本保存而毁原文件。
+#[derive(Clone, Debug)]
+pub struct EditorOpenPlan {
+    pub content: String,
+    pub editable: bool,
+    pub binary: bool,
+    pub notice: Option<String>,
+}
+
+/// 严格 UTF-8 解码；仅当结尾是被截断的多字节字符时丢弃尾巴再试。
+fn strict_utf8_prefix(bytes: &[u8]) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_string()),
+        Err(err) if err.error_len().is_none() => std::str::from_utf8(&bytes[..err.valid_up_to()])
+            .ok()
+            .map(str::to_string),
+        Err(_) => None,
+    }
+}
+
+/// 把原始字节分类为编辑器打开计划（本地与远端共用）。
+pub(crate) fn classify_editor_bytes(bytes: &[u8], truncated: bool) -> EditorOpenPlan {
+    let probe_nul = bytes[..bytes.len().min(8192)].contains(&0);
+    if !probe_nul {
+        if let Some(text) = strict_utf8_prefix(bytes) {
+            if !truncated {
+                return EditorOpenPlan {
+                    content: text,
+                    editable: true,
+                    binary: false,
+                    notice: None,
+                };
+            }
+            return EditorOpenPlan {
+                content: text,
+                editable: false,
+                binary: false,
+                notice: Some(format!(
+                    "文件过大，仅显示开头 {}（只读预览）。",
+                    format_size(bytes.len() as u64)
+                )),
+            };
+        }
+    }
+    let shown = &bytes[..bytes.len().min(HEX_PREVIEW_BYTES)];
+    let notice = if truncated {
+        format!(
+            "该文件为二进制/非 UTF-8 内容且过大，仅显示开头 {} 的十六进制（只读）。",
+            format_size(shown.len() as u64)
+        )
+    } else if bytes.len() > shown.len() {
+        format!(
+            "二进制文件，仅显示前 {} 的十六进制（只读）。",
+            format_size(shown.len() as u64)
+        )
+    } else {
+        "二进制/非 UTF-8 文件，以下为十六进制只读预览（当文本编辑会破坏文件内容）。".to_string()
+    };
+    EditorOpenPlan {
+        content: hex_dump(shown),
+        editable: false,
+        binary: true,
+        notice: Some(notice),
+    }
+}
+
+/// 经典十六进制转储：偏移 + 16 字节/行十六进制 + ASCII 边栏。
+fn hex_dump(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(4) + 64);
+    for (index, chunk) in bytes.chunks(16).enumerate() {
+        let _ = write!(out, "{:08x}  ", index * 16);
+        for byte in chunk {
+            let _ = write!(out, "{byte:02x} ");
+        }
+        if chunk.len() < 16 {
+            out.push_str(&"   ".repeat(16 - chunk.len()));
+        }
+        out.push_str(" |");
+        for &byte in chunk {
+            out.push(if byte.is_ascii_graphic() || byte == b' ' {
+                byte as char
+            } else {
+                '.'
+            });
+        }
+        out.push_str("|\n");
+    }
+    if bytes.is_empty() {
+        out.push_str("(空)\n");
+    }
+    out
+}
+
 static EDITOR_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 编辑器读写请求的全局唯一编号（在多个编辑器窗口间分配）。
@@ -64,6 +162,12 @@ pub struct EditorWindowView {
     local_dir: PathBuf,
     input: Entity<CodeEditorState>,
     original: String,
+    /// 只读预览（二进制十六进制 / 过大文件开头）：禁止保存与编辑标记脏。
+    readonly: bool,
+    /// 当前内容是二进制十六进制预览（状态栏显示与普通文本区分）。
+    binary: bool,
+    /// 打开时的提示条（如「文件过大，仅显示开头…」）。
+    notice: Option<String>,
     loading: bool,
     load_failed: bool,
     saving: bool,
@@ -150,7 +254,7 @@ impl EditorWindowView {
     fn base(
         source: EditorSource,
         name: String,
-        content: String,
+        plan: EditorOpenPlan,
         worker_tx: Option<UnboundedSender<SftpWorkerCommand>>,
         backup_enabled: bool,
         local_dir: PathBuf,
@@ -158,6 +262,12 @@ impl EditorWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let EditorOpenPlan {
+            content,
+            editable,
+            binary,
+            notice,
+        } = plan;
         let language = text_language_for(&name).unwrap_or("plaintext");
         let path_label = match &source {
             EditorSource::Local(p) => p.to_string_lossy().into_owned(),
@@ -204,6 +314,9 @@ impl EditorWindowView {
             local_dir,
             input,
             original: content,
+            readonly: !editable,
+            binary,
+            notice,
             loading,
             load_failed: false,
             saving: false,
@@ -227,14 +340,14 @@ impl EditorWindowView {
     pub fn new_local(
         path: PathBuf,
         name: String,
-        content: String,
+        plan: EditorOpenPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self::base(
             EditorSource::Local(path),
             name,
-            content,
+            plan,
             None,
             true,
             PathBuf::new(),
@@ -256,7 +369,12 @@ impl EditorWindowView {
         Self::base(
             EditorSource::Remote(path),
             name,
-            String::new(),
+            EditorOpenPlan {
+                content: String::new(),
+                editable: true,
+                binary: false,
+                notice: None,
+            },
             worker_tx,
             backup_enabled,
             local_dir,
@@ -272,7 +390,8 @@ impl EditorWindowView {
 
     /// 是否有未保存修改（供 OS 关闭窗口时拦截确认）。
     pub fn is_dirty(&self, cx: &App) -> bool {
-        !self.loading
+        !self.readonly
+            && !self.loading
             && !self.load_failed
             && self.input.read(cx).value().as_ref() != self.original.as_str()
     }
@@ -290,10 +409,14 @@ impl EditorWindowView {
         }
     }
 
-    /// 远端读取完成（由 SftpView 转发）。
-    pub fn on_remote_loaded(&mut self, content: String, cx: &mut Context<Self>) {
-        self.original = content.clone();
-        self.pending_content = Some(content);
+    /// 远端读取完成（由 SftpView 转发）：按字节分类为可编辑文本或只读预览。
+    pub fn on_remote_loaded(&mut self, content: EditorFileContent, cx: &mut Context<Self>) {
+        let plan = classify_editor_bytes(&content.bytes, content.truncated);
+        self.readonly = !plan.editable;
+        self.binary = plan.binary;
+        self.notice = plan.notice;
+        self.original = plan.content.clone();
+        self.pending_content = Some(plan.content);
         self.loading = false;
         self.load_failed = false;
         self.error = None;
@@ -329,7 +452,7 @@ impl EditorWindowView {
     }
 
     fn save(&mut self, close_after: bool, cx: &mut Context<Self>) {
-        if self.loading || self.saving || self.load_failed {
+        if self.readonly || self.loading || self.saving || self.load_failed {
             return;
         }
         self.error = None;
@@ -745,7 +868,8 @@ impl Render for EditorWindowView {
         }
 
         let current = self.input.read(cx).value().to_string();
-        let dirty = !self.loading && !self.load_failed && current != self.original;
+        let dirty =
+            !self.readonly && !self.loading && !self.load_failed && current != self.original;
         let cursor = self.input.read(cx).cursor_position();
         let line_count = current.matches('\n').count() + usize::from(!current.is_empty());
         let error = self.error.clone();
@@ -753,6 +877,9 @@ impl Render for EditorWindowView {
         let loading = self.loading;
         let saving = self.saving;
         let load_failed = self.load_failed;
+        let readonly = self.readonly;
+        let binary = self.binary;
+        let notice = self.notice.clone();
         let confirm_close = self.confirm_close;
         let find_open = self.find.open;
         let goto_open = self.goto_open;
@@ -773,10 +900,19 @@ impl Render for EditorWindowView {
         let editor_input = self.input.clone();
 
         let editor_element = match zoom {
-            0 => Editor::new(&editor_input).xsmall().h_full(),
-            1 => Editor::new(&editor_input).small().h_full(),
-            3 => Editor::new(&editor_input).large().h_full(),
-            _ => Editor::new(&editor_input).h_full(),
+            0 => Editor::new(&editor_input)
+                .xsmall()
+                .readonly(readonly)
+                .h_full(),
+            1 => Editor::new(&editor_input)
+                .small()
+                .readonly(readonly)
+                .h_full(),
+            3 => Editor::new(&editor_input)
+                .large()
+                .readonly(readonly)
+                .h_full(),
+            _ => Editor::new(&editor_input).readonly(readonly).h_full(),
         };
 
         let header = div()
@@ -846,12 +982,14 @@ impl Render for EditorWindowView {
                     .xsmall()
                     .primary()
                     .icon(IconName::Check)
-                    .label(if saving {
+                    .label(if readonly {
+                        "只读预览"
+                    } else if saving {
                         "保存中…"
                     } else {
                         "保存 (Ctrl+S)"
                     })
-                    .disabled(loading || saving || load_failed)
+                    .disabled(loading || saving || load_failed || readonly)
                     .on_click(cx.listener(|this, _, _, cx| this.save(false, cx))),
             )
             .child(
@@ -1024,6 +1162,24 @@ impl Render for EditorWindowView {
                         .child(err),
                 )
             })
+            .when_some(notice.clone(), |s, text| {
+                s.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .mx(px(12.))
+                        .mt(px(10.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(theme.warning.opacity(0.14))
+                        .text_color(theme.foreground)
+                        .text_size(px(12.))
+                        .child(icon(IconName::TriangleAlert, 14., theme.warning))
+                        .child(text),
+                )
+            })
             .when(confirm_close, |s| {
                 s.child(
                     div()
@@ -1095,7 +1251,13 @@ impl Render for EditorWindowView {
                 )
             });
 
-        let status_text = if dirty {
+        let status_text = if readonly {
+            if binary {
+                "二进制 · 只读".to_string()
+            } else {
+                "只读预览".to_string()
+            }
+        } else if dirty {
             "● 未保存".to_string()
         } else {
             "已保存".to_string()
@@ -1124,9 +1286,13 @@ impl Render for EditorWindowView {
             .child("·")
             .child(format_size(current.len() as u64))
             .child("·")
-            .child(language)
+            .child(if binary {
+                "二进制（十六进制）"
+            } else {
+                language
+            })
             .child("·")
-            .child("UTF-8")
+            .child(if binary { "二进制" } else { "UTF-8" })
             .child("·")
             .child(source_label)
             .child(div().flex_1())
@@ -1291,7 +1457,10 @@ pub(crate) fn open_file_with(path: &Path, opener: ExternalOpener) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{ExternalOpener, find_in_path_dirs, find_match, replace_all_matches};
+    use super::{
+        ExternalOpener, classify_editor_bytes, find_in_path_dirs, find_match, hex_dump,
+        replace_all_matches,
+    };
 
     #[test]
     fn find_match_forward_backward_and_wrap() {
@@ -1329,6 +1498,36 @@ mod tests {
         let (out, count) = replace_all_matches("nothing here", "x", "y", true);
         assert_eq!(out, "nothing here");
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn classify_any_file_kind() {
+        // 无扩展名/任意扩展名的 UTF-8 文本都可编辑。
+        let text = classify_editor_bytes(b"all:\n\techo hi\n", false);
+        assert!(text.editable && !text.binary && text.notice.is_none());
+        assert_eq!(text.content, "all:\n\techo hi\n");
+        // 空文件可编辑。
+        assert!(classify_editor_bytes(&[], false).editable);
+        // 含 NUL 的二进制：十六进制只读预览。
+        let bin = classify_editor_bytes(&[0u8, 1, 2, b'A'], false);
+        assert!(!bin.editable && bin.binary);
+        assert!(bin.content.contains("00 01 02 41"));
+        assert!(bin.content.contains("|....A|") || bin.content.contains("A|"));
+        assert!(bin.notice.is_some());
+        // 非 UTF-8：同样走二进制预览。
+        let non_utf8 = classify_editor_bytes(&[0xFF, 0xFE], false);
+        assert!(non_utf8.binary && non_utf8.content.contains("ff fe"));
+        // 超大文本被截断：只读预览且提示。
+        let big = classify_editor_bytes(b"hello world this is a long text", true);
+        assert!(!big.editable && !big.binary);
+        assert!(big.notice.unwrap().contains("过大"));
+        // 截断点落在多字节字符中间：丢弃半个字符而非报错。
+        let cut = classify_editor_bytes(&"héllo".as_bytes()[..2], true);
+        assert_eq!(cut.content, "h");
+        // 十六进制转储格式：第二行偏移 00000010。
+        let dump = hex_dump(&[0u8; 17]);
+        assert!(dump.starts_with("00000000"));
+        assert!(dump.contains("00000010"));
     }
 
     #[test]
