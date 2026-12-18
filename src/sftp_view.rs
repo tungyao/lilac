@@ -13,9 +13,10 @@ use crate::editor_window::{
     next_editor_request_id, open_file_with,
 };
 use crate::models::{VerifyState, format_eta, format_size, format_speed, format_timestamp_short};
+use crate::preview_window::{PreviewWindowEvent, PreviewWindowView, preview_kind_for};
 use crate::sftp_backend::{
-    ChecksumFileResult, ChecksumMethod, ChecksumTarget, EditorFileContent, MAX_TEXT_FILE_BYTES,
-    RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent,
+    ChecksumFileResult, ChecksumMethod, ChecksumTarget, EditorFileContent, MAX_PREVIEW_FILE_BYTES,
+    MAX_TEXT_FILE_BYTES, RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent,
 };
 use crate::ssh_backend::{PreparedConnection, UiEvent};
 use crate::strings::sftp as S;
@@ -1049,6 +1050,12 @@ pub struct SftpView {
     editor_handles: HashMap<EntityId, AnyWindowHandle>,
     /// 独立编辑器窗口事件订阅（保活）。
     editor_subs: Vec<Subscription>,
+    /// 等待远端读取完成的预览窗口（request_id -> 实体）。
+    preview_loads: HashMap<u64, Entity<PreviewWindowView>>,
+    /// 预览窗口句柄（entity_id -> handle）。
+    preview_handles: HashMap<EntityId, AnyWindowHandle>,
+    /// 预览窗口事件订阅（保活）。
+    preview_subs: Vec<Subscription>,
     /// 目录书签全量列表（由 App 持有并广播；本视图按侧/主机过滤显示）。
     bookmarks: Vec<DirectoryBookmark>,
     /// 当前展开书签面板的面板侧（头部「书签」按钮切换）。
@@ -1430,6 +1437,9 @@ impl SftpView {
             external_saves: HashSet::new(),
             editor_handles: HashMap::new(),
             editor_subs: Vec::new(),
+            preview_loads: HashMap::new(),
+            preview_handles: HashMap::new(),
+            preview_subs: Vec::new(),
             bookmarks: Vec::new(),
             bookmark_panel: None,
             pending_remote_jump: None,
@@ -1918,6 +1928,18 @@ impl SftpView {
                     });
                 } else if let Some(ext) = self.external_pending.remove(&request_id) {
                     self.handle_external_loaded(ext, result, cx);
+                }
+            }
+            SftpWorkerEvent::PreviewLoaded {
+                request_id,
+                path: _,
+                result,
+            } => {
+                if let Some(entity) = self.preview_loads.remove(&request_id) {
+                    let _ = entity.update(cx, |view, cx| match result {
+                        Ok(content) => view.on_remote_loaded(content, cx),
+                        Err(err) => view.on_remote_load_error(err, cx),
+                    });
                 }
             }
             SftpWorkerEvent::TextSaved {
@@ -2594,9 +2616,13 @@ impl SftpView {
         };
         let Some(row) = row else { return };
         if !row.is_dir {
-            // 所有文件都可通过内置编辑器打开：文本可编辑，二进制只读十六进制预览，
-            // 过大文件只读预览开头部分。
-            self.open_editor_for_row(side, &row, window, cx);
+            // 图片与 Markdown 走只读预览窗口；其余所有文件走内置编辑器：
+            // 文本可编辑，二进制只读十六进制预览，过大文件只读预览开头部分。
+            if preview_kind_for(&row.name).is_some() {
+                self.open_preview_for_row(side, &row, window, cx);
+            } else {
+                self.open_editor_for_row(side, &row, window, cx);
+            }
             return;
         }
         match side {
@@ -2757,6 +2783,136 @@ impl SftpView {
                 self.editor_loads.insert(request_id, view.clone());
                 self.send_worker(SftpWorkerCommand::ReadTextFile { request_id, path });
                 self.mount_editor_window(view, &row.name, cx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 图片/Markdown 预览（独立窗口）
+
+    /// 把已创建的预览实体挂到独立 OS 窗口中，并订阅其关闭事件。
+    fn mount_preview_window(
+        &mut self,
+        view: Entity<PreviewWindowView>,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe(
+            &view,
+            |this, entity, event: &PreviewWindowEvent, cx| match event {
+                PreviewWindowEvent::Closed => {
+                    this.on_preview_window_closed(entity.clone(), cx);
+                }
+            },
+        );
+        self.preview_subs.push(sub);
+
+        let bounds = Bounds::centered(None, size(px(940.), px(640.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("{title} - Lilac 预览").into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            window_min_size: Some(size(px(640.), px(420.))),
+            app_id: Some("lilac-preview".into()),
+            ..Default::default()
+        };
+        let entity_id = view.entity_id();
+        let view_for_window = view.clone();
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            let _ = window;
+            let _ = cx;
+            view_for_window
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok((handle, _)) => {
+                let _ = this.update(cx, |view, _cx| {
+                    view.preview_handles.insert(entity_id, handle);
+                });
+            }
+            Err(err) => tracing::error!("打开预览窗口失败: {err:#}"),
+        })
+        .detach();
+    }
+
+    fn on_preview_window_closed(
+        &mut self,
+        entity: Entity<PreviewWindowView>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = entity.entity_id();
+        self.preview_loads.retain(|_, v| v.entity_id() != id);
+        if let Some(handle) = self.preview_handles.remove(&id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.notify();
+    }
+
+    /// 双击/右键打开图片或 Markdown 预览（本地同步读前缀；远端经预览读取通道）。
+    fn open_preview_for_row(
+        &mut self,
+        side: PaneSide,
+        row: &FileRow,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = preview_kind_for(&row.name) else {
+            return;
+        };
+        match side {
+            PaneSide::Local => {
+                let path = Path::new(&self.local.cwd).join(&row.name);
+                let (bytes, truncated) = match read_local_prefix(&path, MAX_PREVIEW_FILE_BYTES) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.emit_toast(
+                            ToastKind::Error,
+                            "打开失败",
+                            format!("读取本地文件失败：{e}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let content = EditorFileContent { bytes, truncated };
+                let view = cx.new(|_cx| {
+                    PreviewWindowView::new_local(
+                        row.name.clone(),
+                        path.display().to_string(),
+                        kind,
+                        content,
+                    )
+                });
+                self.mount_preview_window(view, &row.name, cx);
+            }
+            PaneSide::Remote => {
+                if self.demo {
+                    self.emit_toast(
+                        ToastKind::Info,
+                        "演示会话",
+                        "演示远端没有真实文件内容，请连接真实主机后再预览。",
+                        cx,
+                    );
+                    return;
+                }
+                if !self.real_connected {
+                    self.emit_toast(
+                        ToastKind::Warning,
+                        "SFTP 未连接",
+                        "请先连接远端主机，再预览文件。",
+                        cx,
+                    );
+                    return;
+                }
+                let path = remote_join(&self.remote.cwd, &row.name);
+                let request_id = next_editor_request_id();
+                let view = cx.new(|_cx| {
+                    PreviewWindowView::new_remote_loading(row.name.clone(), path.clone(), kind)
+                });
+                self.preview_loads.insert(request_id, view.clone());
+                self.send_worker(SftpWorkerCommand::ReadPreviewFile { request_id, path });
+                self.mount_preview_window(view, &row.name, cx);
             }
         }
     }
@@ -5095,6 +5251,26 @@ impl SftpView {
                 // 原始字节临时文件，类型不限、仅受大小上限限制。
                 let remote_external_ok =
                     side == PaneSide::Local || rows[0].1.size <= MAX_TEXT_FILE_BYTES as u64;
+                if preview_kind_for(&rows[0].1.name).is_some() {
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-preview",
+                            "打开预览",
+                            IconName::Eye,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.context_menu = None;
+                                if let Some(row) = context_selected_row(this, side) {
+                                    this.open_preview_for_row(side, &row, window, cx);
+                                }
+                            },
+                        )),
+                    );
+                }
                 card = card.child(
                     sftp_context_item(
                         "sftp-ctx-edit",

@@ -21,6 +21,7 @@ pub mod dialogs;
 pub mod dialogs_extra;
 pub mod editor_window;
 pub mod models;
+pub mod preview_window;
 pub mod runtime;
 pub mod session;
 pub mod sftp_backend;

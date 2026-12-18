@@ -87,6 +87,11 @@ pub enum SftpWorkerCommand {
         request_id: u64,
         path: String,
     },
+    /// 读取远端文件到内存供图片/Markdown 预览（原始字节，上限见 MAX_PREVIEW_FILE_BYTES）。
+    ReadPreviewFile {
+        request_id: u64,
+        path: String,
+    },
     /// 把编辑后的文本写回远端文件（可选先备份将被覆盖的旧文件）。
     WriteTextFile {
         request_id: u64,
@@ -101,6 +106,9 @@ pub enum SftpWorkerCommand {
 /// 内置编辑器可完整载入编辑的最大远端/本地文件字节数；更大的文件只载入
 /// 前缀作只读预览（二进制文件则以十六进制只读预览）。
 pub const MAX_TEXT_FILE_BYTES: usize = 5 * 1024 * 1024;
+
+/// 图片/Markdown 预览最多载入的字节数（本地与远端一致；超过只回前缀并标记截断）。
+pub const MAX_PREVIEW_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// 编辑器读取远端文件的结果：原始字节（最多 [`MAX_TEXT_FILE_BYTES`] 字节）
 /// 及是否被截断（远端文件比返回内容更大）。分类（可编辑文本/二进制预览）
@@ -208,6 +216,12 @@ pub enum SftpWorkerEvent {
     },
     /// 内置编辑器读取远端文件完成（原始字节；分类由 UI 层判断）。
     TextLoaded {
+        request_id: u64,
+        path: String,
+        result: Result<EditorFileContent, String>,
+    },
+    /// 图片/Markdown 预览读取远端文件完成（原始字节）。
+    PreviewLoaded {
         request_id: u64,
         path: String,
         result: Result<EditorFileContent, String>,
@@ -368,6 +382,22 @@ async fn read_remote_editor_file(
     let truncated = bytes.len() > MAX_TEXT_FILE_BYTES;
     if truncated {
         bytes.truncate(MAX_TEXT_FILE_BYTES);
+    }
+    Ok(EditorFileContent { bytes, truncated })
+}
+
+/// 读取远端文件供预览（上限 [`MAX_PREVIEW_FILE_BYTES`]，超过只回前缀并标记截断）。
+async fn read_remote_preview_file(
+    client: &Arc<SftpClient>,
+    path: &str,
+) -> Result<EditorFileContent, String> {
+    let mut bytes = client
+        .read_file_prefix(path, MAX_PREVIEW_FILE_BYTES + 1)
+        .await
+        .map_err(|e| format!("读取远端文件失败：{e}"))?;
+    let truncated = bytes.len() > MAX_PREVIEW_FILE_BYTES;
+    if truncated {
+        bytes.truncate(MAX_PREVIEW_FILE_BYTES);
     }
     Ok(EditorFileContent { bytes, truncated })
 }
@@ -1936,6 +1966,13 @@ pub async fn run_sftp_worker(
                                 result: Err("SFTP 未连接，无法保存文件。".into()),
                             });
                         }
+                        SftpWorkerCommand::ReadPreviewFile { request_id, path } => {
+                            let _ = event_tx.send(SftpWorkerEvent::PreviewLoaded {
+                                request_id,
+                                path,
+                                result: Err("SFTP 未连接，无法读取文件。".into()),
+                            });
+                        }
                         SftpWorkerCommand::SetRateLimit { bps } => {
                             pending_rate = bps;
                         }
@@ -2271,6 +2308,14 @@ pub async fn run_sftp_worker(
                     SftpWorkerCommand::ReadTextFile { request_id, path } => {
                         let result = read_remote_editor_file(&client_arc, &path).await;
                         let _ = event_tx.send(SftpWorkerEvent::TextLoaded {
+                            request_id,
+                            path,
+                            result,
+                        });
+                    }
+                    SftpWorkerCommand::ReadPreviewFile { request_id, path } => {
+                        let result = read_remote_preview_file(&client_arc, &path).await;
+                        let _ = event_tx.send(SftpWorkerEvent::PreviewLoaded {
                             request_id,
                             path,
                             result,

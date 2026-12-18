@@ -535,7 +535,7 @@ impl LilacApp {
                     FileState::Skipped => ("已跳过".to_string(), theme.warning),
                     FileState::Cancelled => ("已取消".to_string(), theme.muted_foreground),
                 };
-                let (verify_color) = match &file.verify {
+                let verify_color = match &file.verify {
                     VerifyState::Ok { .. } => theme.success,
                     VerifyState::Checking => theme.primary,
                     VerifyState::Mismatch { .. } => theme.danger,
