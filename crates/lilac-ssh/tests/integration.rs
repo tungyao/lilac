@@ -8,9 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lilac_ssh::{
-    AuthMethod, AuthMethodKind, ConnectOptions, Connection, Endpoint, HostKeyStatus, JumpHop,
-    KeyboardInteractivePrompt, LogEvent, PasswordPrompt, PasswordPromptKind, Prompts, ProxyConfig,
-    ProxyKind, Route, TotpAlgorithm, TotpConfig,
+    AuthMethod, AuthMethodKind, ConnectOptions, Connection, Endpoint, ForwardKind, ForwardSpec,
+    HostKeyStatus, JumpHop, KeyboardInteractivePrompt, LogEvent, PasswordPrompt,
+    PasswordPromptKind, Prompts, ProxyConfig, ProxyKind, Route, TotpAlgorithm, TotpConfig,
+    start_forward,
 };
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Response, Session, VerifiedPublicKey};
@@ -137,6 +138,7 @@ struct TestRecords {
     window_changes: Arc<Mutex<Vec<WindowChangeRecord>>>,
     exec_commands: Arc<Mutex<Vec<Vec<u8>>>>,
     direct_tcpip: Arc<Mutex<Vec<(String, u32)>>>,
+    remote_forwards: Arc<Mutex<Vec<(String, u32)>>>,
 }
 
 struct TestSshHandler {
@@ -410,6 +412,34 @@ impl russh::server::Handler for TestSshHandler {
             }
         }
         Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.records
+            .remote_forwards
+            .lock()
+            .unwrap()
+            .push((address.to_string(), *port));
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.records
+            .remote_forwards
+            .lock()
+            .unwrap()
+            .retain(|(h, p)| !(*h == address && *p == port));
+        Ok(true)
     }
 }
 
@@ -891,6 +921,179 @@ async fn auth_keyboard_interactive_ui_fallback_and_wrong_totp() {
         .await
         .unwrap();
     assert!(!outcome2.success);
+}
+
+/// 127.0.0.1 上的简单回显服务器（转发数据面验证用）。
+async fn spawn_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn forwarding_local_dynamic_and_remote_request() {
+    let (_dir, kh_path) = temp_known_hosts();
+    let host_key = test_host_key();
+    let policy = TestPolicy {
+        expected_user: Some("frank".into()),
+        accept_none: true,
+        ..Default::default()
+    };
+    let server = spawn_test_server(policy, host_key).await;
+    let prompts = Arc::new(TestPrompts::new(true));
+    let mut conn = Connection::connect(
+        Route::direct(server.endpoint.clone()),
+        options(&kh_path),
+        prompts.clone(),
+    )
+    .await
+    .unwrap();
+    let outcome = conn
+        .authenticate("frank", &[AuthMethod::None], prompts.clone())
+        .await
+        .unwrap();
+    assert!(outcome.success);
+    let conn = Arc::new(conn);
+    let echo = spawn_echo_server().await;
+
+    // -L：本地监听经 direct-tcpip 桥接到回显服务器。
+    let local = start_forward(
+        conn.clone(),
+        ForwardSpec {
+            id: "t-local".into(),
+            name: "t-local".into(),
+            kind: ForwardKind::Local,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: echo.port(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_ne!(local.bind_port, 0);
+    let mut stream = TcpStream::connect(("127.0.0.1", local.bind_port))
+        .await
+        .unwrap();
+    stream.write_all(b"hello-local").await.unwrap();
+    let mut buf = [0u8; 11];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"hello-local");
+    local.stop(&conn).await;
+
+    // -D：SOCKS5 域名 CONNECT 经同一数据面到达回显服务器。
+    let dynamic = start_forward(
+        conn.clone(),
+        ForwardSpec {
+            id: "t-dyn".into(),
+            name: "t-dyn".into(),
+            kind: ForwardKind::Dynamic,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 0,
+            target_host: String::new(),
+            target_port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let mut socks = TcpStream::connect(("127.0.0.1", dynamic.bind_port))
+        .await
+        .unwrap();
+    socks.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let mut request = vec![5, 1, 0, 3, 9];
+    request.extend_from_slice(b"localhost");
+    request.extend_from_slice(&echo.port().to_be_bytes());
+    socks.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply[0], 5);
+    assert_eq!(reply[1], 0, "SOCKS CONNECT should succeed: {reply:?}");
+    socks.write_all(b"via-socks").await.unwrap();
+    let mut echoed = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"via-socks");
+    dynamic.stop(&conn).await;
+
+    // -R：请求/取消与服务器记录一致（数据面由真实 OpenSSH GUI 实测覆盖）。
+    let actual = conn
+        .request_remote_forward("127.0.0.1", 18199, "127.0.0.1", echo.port())
+        .await
+        .unwrap();
+    assert_eq!(actual, 18199);
+    assert!(
+        server
+            .records
+            .remote_forwards
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(h, p)| h == "127.0.0.1" && *p == 18199),
+        "server should record the tcpip-forward request"
+    );
+    conn.cancel_remote_forward("127.0.0.1", 18199)
+        .await
+        .unwrap();
+    assert!(
+        server.records.remote_forwards.lock().unwrap().is_empty(),
+        "server record should be cleared after cancel"
+    );
+
+    // start_forward 的 Remote 封装：stop 时自动取消。
+    let remote = start_forward(
+        conn.clone(),
+        ForwardSpec {
+            id: "t-remote".into(),
+            name: "t-remote".into(),
+            kind: ForwardKind::Remote,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 18200,
+            target_host: "127.0.0.1".into(),
+            target_port: echo.port(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(remote.bind_port, 18200);
+    assert_eq!(server.records.remote_forwards.lock().unwrap().len(), 1);
+    remote.stop(&conn).await;
+    assert!(server.records.remote_forwards.lock().unwrap().is_empty());
+
+    conn.disconnect().await.unwrap();
 }
 
 #[tokio::test]

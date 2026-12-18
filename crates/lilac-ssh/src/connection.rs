@@ -1,8 +1,9 @@
 //! SSH connection establishment, host-key verification, channels and sessions.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use russh::client::Msg as ClientMsg;
 use russh::{Channel, ChannelMsg, Disconnect};
@@ -17,6 +18,10 @@ use crate::prompts::{HostKeyStatus, Prompts};
 use crate::proxy::{BoxStream, proxy_handshake, spawn_proxy_command};
 use crate::route::{Endpoint, Route};
 
+/// 已注册的远端转发（-R）：`(规范化绑定地址, 端口) -> (本地目标地址, 目标端口)`。
+/// 绑定地址规范化后通配（空串）与回环地址等价匹配，见 [`lookup_remote_forward`]。
+type RemoteForwards = Arc<Mutex<HashMap<(String, u32), (String, u16)>>>;
+
 #[derive(Clone)]
 struct SharedState {
     known_hosts: Arc<Mutex<KnownHosts>>,
@@ -24,6 +29,56 @@ struct SharedState {
     prompts: Arc<dyn Prompts>,
     log: Arc<LogSink>,
     info: Arc<Mutex<ConnectionInfo>>,
+    remote_forwards: RemoteForwards,
+}
+
+/// 绑定地址线上值：空 → `"localhost"`（ssh 默认行为），`"*"` → 空串（通配）。
+fn wire_bind_host(host: &str) -> String {
+    let h = host.trim();
+    match h {
+        "" => "localhost".to_string(),
+        "*" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// 注册表键用的规范化绑定地址：通配类（空/`"*"`/`0.0.0.0`/`::`）统一为空串。
+fn normalize_bind_host(host: &str) -> String {
+    let h = host.trim();
+    match h {
+        "" | "*" | "0.0.0.0" | "::" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn is_loopbackish(host: &str) -> bool {
+    matches!(
+        normalize_bind_host(host).as_str(),
+        "" | "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// 按转发通道打开时的 `(connected_address, connected_port)` 查注册表。
+/// 服务器回报的连接地址可能是具体回环 IP 而非请求时的绑定名，匹配顺序：
+/// 精确 → 通配 → 同为回环类且端口一致。
+fn lookup_remote_forward(
+    map: &HashMap<(String, u32), (String, u16)>,
+    connected_address: &str,
+    connected_port: u32,
+) -> Option<(String, u16)> {
+    if let Some(t) = map.get(&(connected_address.to_string(), connected_port)) {
+        return Some(t.clone());
+    }
+    if let Some(t) = map.get(&(String::new(), connected_port)) {
+        return Some(t.clone());
+    }
+    if is_loopbackish(connected_address) {
+        return map
+            .iter()
+            .find(|((h, p), _)| *p == connected_port && is_loopbackish(h))
+            .map(|(_, t)| t.clone());
+    }
+    None
 }
 
 struct ClientHandler {
@@ -190,6 +245,43 @@ impl russh::client::Handler for ClientHandler {
         }
         Ok(())
     }
+
+    /// 远端转发（-R）数据面：服务器在已注册的监听端口收到连接时开通道，
+    /// 按注册表桥接到本地目标 TCP。未注册的转发一律拒绝。
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<ClientMsg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let target = {
+            let map = self.shared.remote_forwards.lock().ok();
+            map.and_then(|m| lookup_remote_forward(&m, connected_address, connected_port))
+        };
+        let Some((target_host, target_port)) = target else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let connected = tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect((target_host.as_str(), target_port)),
+            )
+            .await;
+            if let Ok(Ok(mut tcp)) = connected {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+            }
+        });
+        Ok(())
+    }
 }
 
 async fn tcp_connect(host: &str, port: u16, timeout: std::time::Duration) -> Result<TcpStream> {
@@ -299,6 +391,7 @@ pub struct Connection {
     terminal_type: String,
     known_hosts: Arc<Mutex<KnownHosts>>,
     known_hosts_path: PathBuf,
+    remote_forwards: RemoteForwards,
 }
 
 impl std::fmt::Debug for Connection {
@@ -339,12 +432,14 @@ impl Connection {
         let known_hosts = Arc::new(Mutex::new(known));
         let log = Arc::new(LogSink::new());
         let info = Arc::new(Mutex::new(ConnectionInfo::default()));
+        let remote_forwards: RemoteForwards = Arc::new(Mutex::new(HashMap::new()));
         let shared = SharedState {
             known_hosts: known_hosts.clone(),
             known_hosts_path: opts.known_hosts_path.clone(),
             prompts: prompts.clone(),
             log: log.clone(),
             info: info.clone(),
+            remote_forwards: remote_forwards.clone(),
         };
         let config = Arc::new(opts.client_config());
         let first_hop = route.first_hop().clone();
@@ -441,6 +536,7 @@ impl Connection {
             terminal_type: opts.terminal_type.clone(),
             known_hosts,
             known_hosts_path: opts.known_hosts_path,
+            remote_forwards,
         })
     }
 
@@ -607,6 +703,87 @@ impl Connection {
             Ok(Err(err)) => Err(SshError::Russh(err)),
             Err(_) => Err(SshError::PingTimeout(timeout)),
         }
+    }
+
+    /// Open a `direct-tcpip` channel to `(host, port)` as seen from the
+    /// server (the data plane of `-L` and `-D` forwards; the caller bridges
+    /// a local TCP stream to `channel.into_stream()`).
+    pub async fn open_direct_tcpip(
+        &self,
+        host: &str,
+        port: u16,
+        originator_address: &str,
+        originator_port: u16,
+    ) -> Result<Channel<ClientMsg>> {
+        let channel = self
+            .handle
+            .channel_open_direct_tcpip(
+                host.to_string(),
+                u32::from(port),
+                originator_address.to_string(),
+                u32::from(originator_port),
+            )
+            .await?;
+        Ok(channel)
+    }
+
+    /// Request a remote (reverse) forward `-R`: the server starts listening
+    /// on `(bind_host, bind_port)` and each incoming connection arrives as a
+    /// `forwarded-tcpip` channel, which the handler bridges to the local
+    /// `(target_host, target_port)` (see `SharedState::remote_forwards`).
+    ///
+    /// The target is registered before the request; on server refusal the
+    /// registration is rolled back. `bind_port == 0` lets the server pick a
+    /// port; the actual port is returned either way.
+    pub async fn request_remote_forward(
+        &self,
+        bind_host: &str,
+        bind_port: u16,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<u32> {
+        let wire = wire_bind_host(bind_host);
+        let key_host = normalize_bind_host(&wire);
+        let requested = u32::from(bind_port);
+        if let Ok(mut map) = self.remote_forwards.lock() {
+            map.insert(
+                (key_host.clone(), requested),
+                (target_host.to_string(), target_port),
+            );
+        }
+        match self.handle.tcpip_forward(wire, requested).await {
+            Ok(returned) => {
+                // russh：指定端口被接受时回 0，仅请求 0 时回服务器分配的端口。
+                let actual = if returned == 0 { requested } else { returned };
+                if actual != requested
+                    && let Ok(mut map) = self.remote_forwards.lock()
+                {
+                    map.remove(&(key_host.clone(), requested));
+                    map.insert((key_host, actual), (target_host.to_string(), target_port));
+                }
+                Ok(actual)
+            }
+            Err(err) => {
+                if let Ok(mut map) = self.remote_forwards.lock() {
+                    map.remove(&(key_host, requested));
+                }
+                Err(SshError::Russh(err))
+            }
+        }
+    }
+
+    /// Cancel a remote forward previously created with
+    /// [`Connection::request_remote_forward`]: unregisters the local bridge
+    /// target first, then asks the server to stop listening.
+    pub async fn cancel_remote_forward(&self, bind_host: &str, bind_port: u16) -> Result<()> {
+        let wire = wire_bind_host(bind_host);
+        if let Ok(mut map) = self.remote_forwards.lock() {
+            map.remove(&(normalize_bind_host(&wire), u32::from(bind_port)));
+        }
+        self.handle
+            .cancel_tcpip_forward(wire, u32::from(bind_port))
+            .await?;
+        Ok(())
     }
 
     /// Disconnect the target and any jump hosts.
@@ -853,5 +1030,60 @@ impl ShellSession {
     pub async fn wait_exit(&mut self) -> Result<Option<u32>> {
         while self.read().await?.is_some() {}
         Ok(self.exit_status)
+    }
+}
+
+#[cfg(test)]
+mod forward_registry_tests {
+    use super::{lookup_remote_forward, normalize_bind_host, wire_bind_host};
+    use std::collections::HashMap;
+
+    #[test]
+    fn bind_host_normalization_and_wire_values() {
+        assert_eq!(wire_bind_host(""), "localhost");
+        assert_eq!(wire_bind_host("*"), "");
+        assert_eq!(wire_bind_host(" 127.0.0.1 "), "127.0.0.1");
+        assert_eq!(normalize_bind_host(""), "");
+        assert_eq!(normalize_bind_host("*"), "");
+        assert_eq!(normalize_bind_host("0.0.0.0"), "");
+        assert_eq!(normalize_bind_host("::"), "");
+        assert_eq!(normalize_bind_host("localhost"), "localhost");
+        assert_eq!(normalize_bind_host(" example.com "), "example.com");
+    }
+
+    #[test]
+    fn lookup_matches_exact_wildcard_and_loopback_aliases() {
+        let mut map: HashMap<(String, u32), (String, u16)> = HashMap::new();
+        map.insert(("localhost".into(), 18081), ("db.local".into(), 5432));
+        map.insert((String::new(), 18082), ("cache".into(), 6379));
+        map.insert(("192.0.2.10".into(), 18083), ("web".into(), 80));
+
+        // 精确匹配
+        assert_eq!(
+            lookup_remote_forward(&map, "localhost", 18081),
+            Some(("db.local".into(), 5432))
+        );
+        // 服务器回报具体回环 IP 时仍能匹配 localhost 绑定
+        assert_eq!(
+            lookup_remote_forward(&map, "127.0.0.1", 18081),
+            Some(("db.local".into(), 5432))
+        );
+        assert_eq!(
+            lookup_remote_forward(&map, "::1", 18081),
+            Some(("db.local".into(), 5432))
+        );
+        // 通配绑定匹配任意连接地址
+        assert_eq!(
+            lookup_remote_forward(&map, "203.0.113.7", 18082),
+            Some(("cache".into(), 6379))
+        );
+        // 具体（非回环）绑定只精确匹配
+        assert_eq!(
+            lookup_remote_forward(&map, "192.0.2.10", 18083),
+            Some(("web".into(), 80))
+        );
+        assert_eq!(lookup_remote_forward(&map, "192.0.2.11", 18083), None);
+        // 端口不一致不匹配
+        assert_eq!(lookup_remote_forward(&map, "127.0.0.1", 9999), None);
     }
 }

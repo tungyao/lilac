@@ -15,6 +15,7 @@
 mod auth;
 mod connection;
 mod error;
+mod forward;
 mod known_hosts;
 mod log;
 mod options;
@@ -29,6 +30,7 @@ pub use auth::{
 };
 pub use connection::{Connection, ExecOutput, ShellSession};
 pub use error::{ProxyError, Result, SshError};
+pub use forward::{ForwardHandle, ForwardKind, ForwardSpec, start_forward};
 pub use known_hosts::{KnownHosts, fingerprint_public_key};
 pub use log::{ConnectionInfo, HostKeyInfo, LogEvent, LogSink, NegotiatedAlgorithms};
 pub use options::{AlgorithmPreferences, ConnectOptions, default_known_hosts_path};
