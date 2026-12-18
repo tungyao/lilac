@@ -173,7 +173,217 @@ impl LilacApp {
             .children(self.render_context_menu(window, cx))
             .children(self.render_toasts(cx))
             .children(dialog_overlay)
+            .children(self.render_command_palette(window, cx))
             .children(unlock_overlay)
+    }
+
+    // ------------------------------------------------------------ 命令面板（Ctrl+K）
+
+    /// 命令面板浮层：顶部居中卡片（搜索框 + 分组列表 + 快捷键提示），
+    /// ↑↓/Ctrl+N/P 移动高亮，回车执行选中项，Esc/Ctrl+K/点击遮罩关闭。
+    pub fn render_command_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.palette_open || self.store.is_locked() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let query = self.palette_input.read(cx).value().to_string();
+        if query != self.palette_last_query {
+            self.palette_last_query = query;
+            self.palette_selected = 0;
+        }
+        let items = self.palette_visible_items(cx);
+        if self.palette_selected >= items.len() {
+            self.palette_selected = items.len().saturating_sub(1);
+        }
+        let selected = self.palette_selected;
+        let query_input = self.palette_input.clone();
+        let _ = window;
+
+        let mut list = div()
+            .id("palette-list")
+            .v_flex()
+            .gap(px(2.))
+            .p(px(6.))
+            .max_h(px(336.))
+            .overflow_y_scroll();
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(28.))
+                    .text_size(px(12.5))
+                    .text_color(theme.muted_foreground)
+                    .child(strings::palette::NO_RESULTS),
+            );
+        }
+        let palette_hover_bg = theme.muted;
+        let mut last_group: Option<&'static str> = None;
+        for (index, item) in items.iter().enumerate() {
+            if last_group != Some(item.group) {
+                last_group = Some(item.group);
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(6.))
+                        .pb(px(2.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(item.group),
+                );
+            }
+            let is_selected = index == selected;
+            let action = item.action.clone();
+            let row_fg = if is_selected {
+                theme.accent_foreground
+            } else {
+                theme.foreground
+            };
+            let sub_fg = if is_selected {
+                theme.accent_foreground.opacity(0.8)
+            } else {
+                theme.muted_foreground
+            };
+            list = list.child(
+                div()
+                    .id(("palette-item", index))
+                    .h_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .h(px(40.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(is_selected, |s| s.bg(theme.accent))
+                    .when(!is_selected, |s| s.hover(move |s| s.bg(palette_hover_bg)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .flex_shrink_0()
+                            .bg(if is_selected {
+                                theme.accent_foreground.opacity(0.16)
+                            } else {
+                                theme.muted
+                            })
+                            .child(icon(item.icon, 14., row_fg)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(row_fg)
+                            .child(item.title.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .text_color(sub_fg)
+                            .child(item.subtitle.clone()),
+                    )
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered && this.palette_selected != index {
+                            this.palette_selected = index;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_palette_action(action.clone(), window, cx);
+                    })),
+            );
+        }
+
+        let counter = if items.is_empty() {
+            String::new()
+        } else {
+            format!("{} / {} 项", selected + 1, items.len())
+        };
+        let card = div()
+            .id("command-palette")
+            .v_flex()
+            .w(px(620.))
+            .max_h(px(480.))
+            .bg(theme.popover)
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme.border)
+            .shadow(soft_shadow(theme.is_dark()))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .h(px(48.))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(icon(IconName::Search, 16., theme.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&query_input).appearance(false).bordered(false)),
+                    ),
+            )
+            .child(list)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .px(px(14.))
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child(strings::palette::HINT_NAV)
+                    .child(strings::palette::HINT_ENTER)
+                    .child(strings::palette::HINT_CLOSE)
+                    .child(div().flex_1())
+                    .child(counter),
+            );
+
+        Some(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(88.))
+                .px(px(16.))
+                .bg(theme.overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_command_palette(window, cx)),
+                )
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     // ------------------------------------------------------------ 标题栏
@@ -287,6 +497,39 @@ impl LilacApp {
                 s.child(pill("演示模式", theme.accent, theme.accent_foreground))
             })
             .child(div().flex_1())
+            .when(!locked, |s| {
+                s.child(
+                    div()
+                        .id("titlebar-palette")
+                        .h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(999.))
+                        .cursor_pointer()
+                        .bg(theme.muted.opacity(0.55))
+                        .hover(|s| s.opacity(0.85))
+                        .child(icon(IconName::Search, 13., theme.muted_foreground))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child(strings::palette::TITLEBAR_TRIGGER),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.muted_foreground)
+                                .child("Ctrl+K"),
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_command_palette(window, cx)
+                            }),
+                        ),
+                )
+            })
             .when(!locked, |s| s.child(sync_chip))
             .child(vault_chip)
             .child(

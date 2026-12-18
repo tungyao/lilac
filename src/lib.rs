@@ -15,6 +15,8 @@
 pub mod app;
 pub mod assets;
 pub mod backend;
+pub mod bookmarks;
+pub mod command_palette;
 pub mod dialogs;
 pub mod dialogs_extra;
 pub mod editor_window;

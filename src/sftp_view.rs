@@ -7,6 +7,7 @@
 //! - 中间：上传 / 下载箭头按钮
 //! - 底部：传输队列（逐文件进度条、速度、ETA、取消、清除）
 
+use crate::bookmarks::{BookmarkSide, DirectoryBookmark, default_bookmark_name};
 use crate::editor_window::{
     EditorWindowEvent, EditorWindowView, ExternalOpener, classify_editor_bytes, find_in_path,
     next_editor_request_id, open_file_with,
@@ -69,6 +70,10 @@ pub enum SftpViewEvent {
     /// 无工作器连接的占位标签请求重新连接（会话恢复的快速连接标签），
     /// 需要父级弹出密码询问并重新建连。
     ReconnectRequested,
+    /// 请求加入目录书签（命名已确认；父级负责持久化并广播给所有 SFTP 视图）。
+    BookmarkAddRequested { bookmark: DirectoryBookmark },
+    /// 请求移除目录书签。
+    BookmarkRemoveRequested { id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -857,6 +862,13 @@ enum SftpDialog {
         /// (名称, 是否为目录)
         items: Vec<(String, bool)>,
     },
+    /// 加入书签时输入名称（路径已确定）。
+    BookmarkName {
+        side: PaneSide,
+        path: String,
+        input: Entity<InputState>,
+        error: Option<String>,
+    },
     Checksum(ChecksumDialogState),
 }
 
@@ -1005,6 +1017,12 @@ pub struct SftpView {
     editor_handles: HashMap<EntityId, AnyWindowHandle>,
     /// 独立编辑器窗口事件订阅（保活）。
     editor_subs: Vec<Subscription>,
+    /// 目录书签全量列表（由 App 持有并广播；本视图按侧/主机过滤显示）。
+    bookmarks: Vec<DirectoryBookmark>,
+    /// 当前展开书签面板的面板侧（头部「书签」按钮切换）。
+    bookmark_panel: Option<PaneSide>,
+    /// 连接建立后待跳转的远程书签路径（命令面板冷启动跳转时排队）。
+    pending_remote_jump: Option<String>,
 }
 
 impl EventEmitter<SftpViewEvent> for SftpView {}
@@ -1376,6 +1394,9 @@ impl SftpView {
             external_saves: HashSet::new(),
             editor_handles: HashMap::new(),
             editor_subs: Vec::new(),
+            bookmarks: Vec::new(),
+            bookmark_panel: None,
+            pending_remote_jump: None,
         }
     }
 
@@ -1454,6 +1475,145 @@ impl SftpView {
             Some("会话已恢复：此标签为快速连接，凭据未保存。点击「重新连接」输入密码继续。".into());
         view.pending_cwd_sync = true;
         view
+    }
+
+    // ------------------------------------------------------------ 目录书签
+
+    /// App 广播最新书签列表（加入/移除/启动加载/新标签挂载时调用）。
+    pub(crate) fn set_bookmarks(
+        &mut self,
+        bookmarks: Vec<DirectoryBookmark>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bookmarks = bookmarks;
+        cx.notify();
+    }
+
+    pub(crate) fn local_cwd(&self) -> &str {
+        &self.local.cwd
+    }
+
+    pub(crate) fn remote_cwd(&self) -> &str {
+        &self.remote.cwd
+    }
+
+    /// 当前侧目录若已加入书签，返回该书签。
+    pub(crate) fn current_bookmark(&self, side: BookmarkSide) -> Option<DirectoryBookmark> {
+        let cwd = match side {
+            BookmarkSide::Local => self.local.cwd.as_str(),
+            BookmarkSide::Remote => self.remote.cwd.as_str(),
+        };
+        self.bookmarks
+            .iter()
+            .find(|b| b.is_current_for(side, cwd, self.host_id.as_deref(), &self.title))
+            .cloned()
+    }
+
+    pub(crate) fn current_bookmark_id(&self, side: BookmarkSide) -> Option<String> {
+        self.current_bookmark(side).map(|b| b.id)
+    }
+
+    /// 构造书签（远程归属当前会话主机；本地无归属）。
+    fn make_bookmark(&self, side: BookmarkSide, path: String, name: String) -> DirectoryBookmark {
+        match side {
+            BookmarkSide::Local => DirectoryBookmark::new(name, side, path, None, String::new()),
+            BookmarkSide::Remote => {
+                DirectoryBookmark::new(name, side, path, self.host_id.clone(), self.title.clone())
+            }
+        }
+    }
+
+    /// 打开「输入书签名」对话框（默认名取路径尾段）。
+    fn open_bookmark_name_dialog(
+        &mut self,
+        side: PaneSide,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_name = default_bookmark_name(&path, bookmark_side_of(side));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(S::BOOKMARK_NAME_PLACEHOLDER)
+                .default_value(default_name)
+        });
+        self.focus_input(&input, window, cx);
+        self.bookmark_panel = None;
+        self.dialog = Some(SftpDialog::BookmarkName {
+            side,
+            path,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// 为当前侧目录打开加书签对话框（当前目录已有书签时仅提示）。
+    pub(crate) fn open_bookmark_dialog_current(
+        &mut self,
+        side: BookmarkSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.current_bookmark(side) {
+            self.emit_toast(
+                ToastKind::Info,
+                S::BOOKMARKS,
+                format!("当前目录已有书签「{}」。", existing.name),
+                cx,
+            );
+            return;
+        }
+        let cwd = match side {
+            BookmarkSide::Local => self.local.cwd.clone(),
+            BookmarkSide::Remote => self.remote.cwd.clone(),
+        };
+        self.open_bookmark_name_dialog(pane_side_of(side), cwd, window, cx);
+    }
+
+    /// 移除当前侧目录的书签。
+    pub(crate) fn remove_bookmark_current(&mut self, side: BookmarkSide, cx: &mut Context<Self>) {
+        if let Some(bookmark) = self.current_bookmark(side) {
+            cx.emit(SftpViewEvent::BookmarkRemoveRequested {
+                id: bookmark.id.clone(),
+            });
+            self.emit_toast(
+                ToastKind::Success,
+                S::BOOKMARKS,
+                format!("已移除书签「{}」。", bookmark.name),
+                cx,
+            );
+        }
+    }
+
+    /// 跳转到书签目录；远程会话未连接时排队，连接成功后自动跳转。
+    /// 返回该书签是否适用于本视图（远程主机不匹配时为 false）。
+    pub(crate) fn jump_to_bookmark(
+        &mut self,
+        bookmark: &DirectoryBookmark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match bookmark.side {
+            BookmarkSide::Local => {
+                self.bookmark_panel = None;
+                self.set_cwd(PaneSide::Local, bookmark.path.clone(), window, cx);
+                true
+            }
+            BookmarkSide::Remote => {
+                if !bookmark.host_matches(self.host_id.as_deref(), &self.title) {
+                    return false;
+                }
+                self.bookmark_panel = None;
+                if self.demo || self.real_connected {
+                    self.set_cwd(PaneSide::Remote, bookmark.path.clone(), window, cx);
+                } else {
+                    self.pending_remote_jump = Some(bookmark.path.clone());
+                    cx.notify();
+                }
+                true
+            }
+        }
     }
 
     /// 当前面板状态快照（供会话恢复保存）。
@@ -1549,6 +1709,13 @@ impl SftpView {
                 // 首次连接回到主目录；断线重连则尽量保持离开前的目录。
                 if self.remote.cwd.is_empty() || self.remote.cwd == "/" {
                     self.remote.cwd = home;
+                    self.pending_cwd_sync = true;
+                }
+                // 命令面板冷启动跳转的远程书签在连接就绪后落地。
+                if let Some(path) = self.pending_remote_jump.take()
+                    && path != self.remote.cwd
+                {
+                    self.remote.cwd = path;
                     self.pending_cwd_sync = true;
                 }
                 self.remote.clear_selection();
@@ -2916,6 +3083,11 @@ impl SftpView {
 
     /// 关闭内部浮层（右键菜单优先，其次对话框），供应用级 Esc 处理调用。
     pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.bookmark_panel.is_some() {
+            self.bookmark_panel = None;
+            cx.notify();
+            return true;
+        }
         if self.context_menu.take().is_some() {
             cx.notify();
             return true;
@@ -3057,6 +3229,32 @@ impl SftpView {
                     }
                 }
             }
+            SftpDialog::BookmarkName {
+                side,
+                path,
+                input,
+                error: _,
+            } => {
+                let name = input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    self.dialog = Some(SftpDialog::BookmarkName {
+                        side,
+                        path,
+                        input,
+                        error: Some("请输入书签名称。".into()),
+                    });
+                    cx.notify();
+                    return;
+                }
+                let bookmark = self.make_bookmark(bookmark_side_of(side), path, name.clone());
+                cx.emit(SftpViewEvent::BookmarkAddRequested { bookmark });
+                self.emit_toast(
+                    ToastKind::Success,
+                    S::BOOKMARKS,
+                    format!("已添加书签「{name}」。"),
+                    cx,
+                );
+            }
             SftpDialog::Checksum(_) => {
                 cx.notify();
                 return;
@@ -3162,7 +3360,11 @@ impl SftpView {
                 self.navigate_to_input(PaneSide::Remote, window, cx);
             }
         } else if key == "escape" {
-            if self.context_menu.is_some() {
+            if self.bookmark_panel.is_some() {
+                cx.stop_propagation();
+                self.bookmark_panel = None;
+                cx.notify();
+            } else if self.context_menu.is_some() {
                 cx.stop_propagation();
                 self.context_menu = None;
                 cx.notify();
@@ -3673,6 +3875,9 @@ impl SftpView {
         let real_connecting = self.real_connecting;
         let real_connected = self.real_connected;
         let show_hidden = self.show_hidden;
+        let bookmark_side = bookmark_side_of(side);
+        let bookmark_current = self.current_bookmark_id(bookmark_side).is_some();
+        let bookmark_panel_open = self.bookmark_panel == Some(side);
         let side_u: u64 = if side == PaneSide::Remote { 1 } else { 0 };
         let selected_valid: Vec<&FileRow> = selected
             .iter()
@@ -3850,6 +4055,29 @@ impl SftpView {
                             this.toggle_hidden(cx);
                         })),
                     )
+                    .child({
+                        let btn = Button::new(("sftp-bookmark", side_u))
+                            .xsmall()
+                            .icon(if bookmark_current {
+                                IconName::Check
+                            } else {
+                                IconName::Plus
+                            })
+                            .label("书签")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bookmark_panel = if this.bookmark_panel == Some(side) {
+                                    None
+                                } else {
+                                    Some(side)
+                                };
+                                cx.notify();
+                            }));
+                        if bookmark_current || bookmark_panel_open {
+                            btn.primary().into_any_element()
+                        } else {
+                            btn.ghost().into_any_element()
+                        }
+                    })
                     .when(real_remote && !real_connecting, |s| {
                         s.child(
                             Button::new(("sftp-retry", side_u))
@@ -4293,6 +4521,174 @@ impl SftpView {
             .text_color(theme.muted_foreground)
             .child(selected_text);
 
+        // 书签面板（路径栏下方的内联下拉）：当前目录加/移书签 + 书签列表点击跳转。
+        let bookmark_panel_el: Option<AnyElement> = if bookmark_panel_open {
+            let relevant: Vec<DirectoryBookmark> = self
+                .bookmarks
+                .iter()
+                .filter(|b| {
+                    b.side == bookmark_side
+                        && (bookmark_side == BookmarkSide::Local
+                            || b.host_matches(self.host_id.as_deref(), &self.title))
+                })
+                .cloned()
+                .collect();
+            let mut panel = div()
+                .id(("sftp-bookmark-panel", side_u))
+                .v_flex()
+                .px(px(8.))
+                .py(px(6.))
+                .gap(px(2.))
+                .max_h(px(244.))
+                .overflow_y_scroll();
+            let (toggle_label, toggle_icon) = if bookmark_current {
+                (S::REMOVE_CURRENT_BOOKMARK, IconName::X)
+            } else {
+                (S::ADD_CURRENT_BOOKMARK, IconName::Plus)
+            };
+            panel = panel.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(6.))
+                    .pb(px(4.))
+                    .child(icon(IconName::Folder, 14., theme.primary).text_size(px(12.)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(S::BOOKMARKS),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(cwd.clone()),
+                    )
+                    .child(
+                        Button::new(("sftp-bookmark-toggle-current", side_u))
+                            .xsmall()
+                            .ghost()
+                            .icon(toggle_icon)
+                            .label(toggle_label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.current_bookmark(bookmark_side).is_some() {
+                                    this.remove_bookmark_current(bookmark_side, cx);
+                                    this.bookmark_panel = None;
+                                } else {
+                                    this.open_bookmark_dialog_current(bookmark_side, window, cx);
+                                }
+                            })),
+                    ),
+            );
+            if relevant.is_empty() {
+                panel = panel.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(10.))
+                        .text_size(px(11.5))
+                        .text_color(theme.muted_foreground)
+                        .child(S::BOOKMARKS_EMPTY),
+                );
+            }
+            let bookmark_hover_bg = theme.muted;
+            for bookmark in relevant {
+                let is_current = bookmark_current
+                    && bookmark.is_current_for(
+                        bookmark_side,
+                        &cwd,
+                        self.host_id.as_deref(),
+                        &self.title,
+                    );
+                let jump_target = bookmark.clone();
+                let remove_id = bookmark.id.clone();
+                let row_icon = match bookmark.side {
+                    BookmarkSide::Local => IconName::FolderOpen,
+                    BookmarkSide::Remote => IconName::Folder,
+                };
+                panel = panel.child(
+                    div()
+                        .id(format!("sftp-bookmark-row-{}", bookmark.id))
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(bookmark_hover_bg))
+                        .child(icon(row_icon, 14., theme.primary))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .whitespace_nowrap()
+                                .child(bookmark.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child(bookmark.path.clone()),
+                        )
+                        .when(is_current, |s| {
+                            s.child(pill(
+                                S::BOOKMARK_CURRENT,
+                                theme.accent,
+                                theme.accent_foreground,
+                            ))
+                        })
+                        .child(
+                            icon_button(
+                                format!("sftp-bookmark-remove-{}", bookmark.id),
+                                IconName::X,
+                                13.,
+                                cx,
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.emit(SftpViewEvent::BookmarkRemoveRequested {
+                                        id: remove_id.clone(),
+                                    });
+                                    this.emit_toast(
+                                        ToastKind::Success,
+                                        S::BOOKMARKS,
+                                        "书签已移除。",
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_bookmark(&jump_target, window, cx);
+                        })),
+                );
+            }
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .child(panel)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         let drop_bg = theme.accent.opacity(if dark { 0.16 } else { 0.10 });
         div()
             .v_flex()
@@ -4321,6 +4717,7 @@ impl SftpView {
             .child(header)
             .child(breadcrumb)
             .child(path_editor)
+            .children(bookmark_panel_el)
             .child(col_head)
             .child(list)
             .child(pane_footer)
@@ -4517,6 +4914,62 @@ impl SftpView {
                     }
                 }
             }
+            if rows.len() == 1 && rows[0].1.is_dir {
+                let dir_path = match side {
+                    PaneSide::Local => Path::new(&self.local.cwd)
+                        .join(&rows[0].1.name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    PaneSide::Remote => remote_join(&self.remote.cwd, &rows[0].1.name),
+                };
+                let bside = bookmark_side_of(side);
+                let existing_id = self
+                    .bookmarks
+                    .iter()
+                    .find(|b| {
+                        b.side == bside
+                            && b.path == dir_path
+                            && (bside == BookmarkSide::Local
+                                || b.host_matches(self.host_id.as_deref(), &self.title))
+                    })
+                    .map(|b| b.id.clone());
+                if let Some(bookmark_id) = existing_id {
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-bookmark",
+                            S::REMOVE_BOOKMARK,
+                            IconName::X,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.emit(SftpViewEvent::BookmarkRemoveRequested {
+                                id: bookmark_id.clone(),
+                            });
+                            this.emit_toast(ToastKind::Success, S::BOOKMARKS, "书签已移除。", cx);
+                        })),
+                    );
+                } else {
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-bookmark",
+                            S::ADD_BOOKMARK,
+                            IconName::Plus,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.context_menu = None;
+                                this.open_bookmark_name_dialog(side, dir_path.clone(), window, cx);
+                            },
+                        )),
+                    );
+                }
+            }
             card = card.child(div().h(px(1.)).bg(theme.border).my(px(3.)));
             for (id, label, algorithm) in [
                 ("sftp-ctx-md5", S::CHECKSUM_MD5, ChecksumAlgorithm::Md5),
@@ -4581,6 +5034,11 @@ impl SftpView {
                     })),
                 );
         } else {
+            let (current_bm_label, current_bm_icon, current_bm_remove_id) =
+                match self.current_bookmark(bookmark_side_of(side)) {
+                    Some(bm) => (S::REMOVE_CURRENT_BOOKMARK, IconName::X, Some(bm.id.clone())),
+                    None => (S::ADD_CURRENT_BOOKMARK, IconName::Plus, None),
+                };
             card = card
                 .child(
                     sftp_context_item(
@@ -4622,6 +5080,25 @@ impl SftpView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
                         this.select_all(side, cx);
+                    })),
+                )
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-bookmark-current",
+                        current_bm_label,
+                        current_bm_icon,
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        if let Some(id) = current_bm_remove_id.clone() {
+                            cx.emit(SftpViewEvent::BookmarkRemoveRequested { id });
+                            this.emit_toast(ToastKind::Success, S::BOOKMARKS, "书签已移除。", cx);
+                        } else {
+                            this.open_bookmark_dialog_current(bookmark_side_of(side), window, cx);
+                        }
                     })),
                 );
         }
@@ -4977,6 +5454,9 @@ impl SftpView {
                 format!("{} · {}", S::RENAME_TITLE, side_label(*side))
             }
             SftpDialog::Delete { .. } => S::DELETE_TITLE.to_string(),
+            SftpDialog::BookmarkName { side, .. } => {
+                format!("{} · {}", S::BOOKMARK_NAME_TITLE, side_label(*side))
+            }
             SftpDialog::Checksum(_) => unreachable!("checksum dialog handled above"),
         };
 
@@ -5036,6 +5516,30 @@ impl SftpView {
                     )
                     .into_any_element()
             }
+            SftpDialog::BookmarkName {
+                input, path, error, ..
+            } => {
+                let input = input.clone();
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(34.))
+                            .child(Input::new(&input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("目录：{path}")),
+                    )
+                    .when_some(error.clone(), |s, err| {
+                        s.child(div().text_size(px(12.)).text_color(theme.danger).child(err))
+                    })
+                    .into_any_element()
+            }
             SftpDialog::NewFolder { input, error, .. }
             | SftpDialog::Rename { input, error, .. } => {
                 let input = input.clone();
@@ -5060,6 +5564,7 @@ impl SftpView {
             SftpDialog::Delete { .. } => (S::DELETE, true),
             SftpDialog::NewFolder { .. } => (S::CREATE, false),
             SftpDialog::Rename { .. } => (S::CONFIRM, false),
+            SftpDialog::BookmarkName { .. } => (S::CONFIRM, false),
             SftpDialog::Checksum(_) => unreachable!("checksum dialog handled above"),
         };
         let confirm_btn = if is_delete {
@@ -5421,6 +5926,20 @@ fn relative_parts(from_side: PaneSide, old_cwd: &str, new_cwd: &str) -> Vec<Stri
         rel.push(part.clone());
     }
     rel
+}
+
+fn bookmark_side_of(side: PaneSide) -> BookmarkSide {
+    match side {
+        PaneSide::Local => BookmarkSide::Local,
+        PaneSide::Remote => BookmarkSide::Remote,
+    }
+}
+
+fn pane_side_of(side: BookmarkSide) -> PaneSide {
+    match side {
+        BookmarkSide::Local => PaneSide::Local,
+        BookmarkSide::Remote => PaneSide::Remote,
+    }
 }
 
 fn side_label(side: PaneSide) -> &'static str {

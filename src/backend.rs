@@ -9,6 +9,7 @@
 //! 因此保存主机会按需查找/创建同名分组；读取主机时把 `group_id` 还原为分组名。
 //! 最近连接、转发规则名称等 UI 级附加数据以 JSON 形式存放在保险库 `settings` 表中。
 
+use crate::bookmarks::DirectoryBookmark;
 use crate::models::*;
 use crate::runtime::now_ms;
 use lilac_vault::{
@@ -585,6 +586,30 @@ impl Store {
         Ok(())
     }
 
+    // ---------------------------------------------------------------- 目录书签（加密）
+
+    /// 读取目录书签：整表 JSON 存放在保险库逐字段加密的秘密槽中
+    /// （`app` / `directory_bookmarks` / `list`），与密码同等加密强度；
+    /// 无记录时返回空列表。
+    pub fn bookmarks(&self) -> Result<Vec<DirectoryBookmark>, String> {
+        match self.get_secret(BOOKMARKS_OWNER_KIND, BOOKMARKS_OWNER_ID, BOOKMARKS_FIELD)? {
+            Some(text) => serde_json::from_str::<Vec<DirectoryBookmark>>(&text)
+                .map_err(|e| format!("书签数据损坏：{e}")),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// 保存目录书签列表到加密秘密槽。
+    pub fn save_bookmarks(&mut self, bookmarks: &[DirectoryBookmark]) -> Result<(), String> {
+        let text = serde_json::to_string(bookmarks).map_err(|e| format!("序列化书签失败：{e}"))?;
+        self.set_secret(
+            BOOKMARKS_OWNER_KIND,
+            BOOKMARKS_OWNER_ID,
+            BOOKMARKS_FIELD,
+            &text,
+        )
+    }
+
     /// 生成一个新的实体 id。
     pub fn new_id(prefix: &str) -> String {
         format!("{prefix}-{}", uuid::Uuid::new_v4())
@@ -594,6 +619,9 @@ impl Store {
 const SETTINGS_KEY: &str = "app.settings";
 const RECENTS_KEY: &str = "app.recents";
 const FORWARD_NAMES_KEY: &str = "app.forward_names";
+const BOOKMARKS_OWNER_KIND: &str = "app";
+const BOOKMARKS_OWNER_ID: &str = "directory_bookmarks";
+const BOOKMARKS_FIELD: &str = "list";
 
 fn to_unix_secs(ms: i64) -> i64 {
     if ms > 10_000_000_000 { ms / 1000 } else { ms }

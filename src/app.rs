@@ -5,6 +5,10 @@
 //! SFTP 由 `sftp_view` / `sftp_backend`（`lilac-ssh` + `lilac-sftp`）提供。
 
 use crate::backend::{Store, VaultInfo, resolve_data_dir};
+use crate::bookmarks::{BookmarkSide, DirectoryBookmark};
+use crate::command_palette::{
+    PaletteAction, PaletteItem, build_palette_items, filter_palette_items,
+};
 use crate::dialogs::*;
 use crate::dialogs_extra::*;
 use crate::models::*;
@@ -94,6 +98,15 @@ pub struct LilacApp {
     pub forwards: Vec<ForwardRuleUi>,
     pub recents: Vec<RecentEntry>,
     pub settings: SettingsUi,
+    /// 目录书签（加密存放在保险库秘密槽；解锁后由 reload_data 加载）。
+    pub bookmarks: Vec<DirectoryBookmark>,
+
+    // 命令面板（Ctrl+K）
+    pub palette_open: bool,
+    pub palette_input: Entity<InputState>,
+    pub palette_selected: usize,
+    pub palette_enter_pending: bool,
+    pub palette_last_query: String,
 
     // 侧栏
     pub sidebar_tab: SidebarTab,
@@ -237,6 +250,7 @@ impl LilacApp {
                 .masked(true)
                 .submit_on_enter(true)
         });
+        let palette_input = new_input(window, cx, crate::strings::palette::PLACEHOLDER, "");
         let settings_font_family = new_input(
             window,
             cx,
@@ -261,6 +275,12 @@ impl LilacApp {
             forwards: Vec::new(),
             recents: Vec::new(),
             settings,
+            bookmarks: Vec::new(),
+            palette_open: false,
+            palette_input,
+            palette_selected: 0,
+            palette_enter_pending: false,
+            palette_last_query: String::new(),
             sidebar_tab: SidebarTab::Hosts,
             host_search,
             cred_search,
@@ -310,6 +330,15 @@ impl LilacApp {
             |_this, _state, _ev: &InputEvent, cx| cx.notify(),
         );
         app._subs.extend([s1, s2, s3]);
+        // 命令面板搜索框：输入变化刷新浮层；回车键可能被输入框消费，
+        // 经事件订阅置 pending 标记，在下次 render（持有 Window）时执行。
+        let s4 = cx.subscribe(&app.palette_input, |this, _state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.palette_enter_pending = true;
+            }
+            cx.notify();
+        });
+        app._subs.push(s4);
 
         app.reload_data(cx);
         app.apply_theme_prefs(cx);
@@ -394,6 +423,8 @@ impl LilacApp {
             self.credentials.clear();
             self.forwards.clear();
             self.recents.clear();
+            self.bookmarks.clear();
+            self.palette_open = false;
             cx.notify();
             return;
         }
@@ -401,6 +432,8 @@ impl LilacApp {
         self.credentials = self.store.list_credentials().unwrap_or_default();
         self.forwards = self.store.list_forwards().unwrap_or_default();
         self.recents = self.store.recents().unwrap_or_default();
+        self.bookmarks = self.store.bookmarks().unwrap_or_default();
+        self.broadcast_bookmarks(cx);
         self.settings = self.store.settings();
         cx.notify();
     }
@@ -2063,6 +2096,9 @@ impl LilacApp {
             }
             None => cx.new(|cx| SftpView::new(info, window, cx)),
         };
+        view.update(cx, |view, cx| {
+            view.set_bookmarks(self.bookmarks.clone(), cx)
+        });
         let sub = cx.subscribe(
             &view,
             |this, entity, event: &SftpViewEvent, cx| match event {
@@ -2092,6 +2128,12 @@ impl LilacApp {
                             this.set_sync_notice(false, format!("远端数据恢复失败：{err}"), cx)
                         }
                     }
+                }
+                SftpViewEvent::BookmarkAddRequested { bookmark } => {
+                    this.add_bookmark(bookmark.clone(), cx);
+                }
+                SftpViewEvent::BookmarkRemoveRequested { id } => {
+                    this.remove_bookmark(id, cx);
                 }
             },
         );
@@ -2177,6 +2219,9 @@ impl LilacApp {
 
     /// 挂载一个已创建的 SFTP 视图为新标签（连接型与恢复占位共用）。
     fn mount_sftp_view(&mut self, view: Entity<SftpView>, cx: &mut Context<Self>) {
+        view.update(cx, |view, cx| {
+            view.set_bookmarks(self.bookmarks.clone(), cx)
+        });
         let sub = cx.subscribe(
             &view,
             |this, entity, event: &SftpViewEvent, cx| match event {
@@ -2206,6 +2251,12 @@ impl LilacApp {
                             this.set_sync_notice(false, format!("远端数据恢复失败：{err}"), cx)
                         }
                     }
+                }
+                SftpViewEvent::BookmarkAddRequested { bookmark } => {
+                    this.add_bookmark(bookmark.clone(), cx);
+                }
+                SftpViewEvent::BookmarkRemoveRequested { id } => {
+                    this.remove_bookmark(id, cx);
                 }
             },
         );
@@ -2860,6 +2911,224 @@ impl LilacApp {
         }
     }
 
+    // ------------------------------------------------------------ 命令面板与目录书签
+
+    /// 加入书签（SFTP 视图事件入口）：去重更新后加密落库并广播到全部 SFTP 标签。
+    pub fn add_bookmark(&mut self, bookmark: DirectoryBookmark, cx: &mut Context<Self>) {
+        crate::bookmarks::upsert_bookmark(&mut self.bookmarks, bookmark);
+        if let Err(err) = self.store.save_bookmarks(&self.bookmarks) {
+            self.add_toast(
+                ToastKind::Error,
+                "书签保存失败",
+                format!("{err} 书签仅在本次运行中保留。"),
+                cx,
+            );
+        }
+        self.broadcast_bookmarks(cx);
+    }
+
+    /// 移除书签（SFTP 视图事件入口）。
+    pub fn remove_bookmark(&mut self, id: &str, cx: &mut Context<Self>) {
+        if crate::bookmarks::remove_bookmark(&mut self.bookmarks, id) {
+            if let Err(err) = self.store.save_bookmarks(&self.bookmarks) {
+                self.add_toast(
+                    ToastKind::Error,
+                    "书签保存失败",
+                    format!("{err} 删除仅在本次运行中生效。"),
+                    cx,
+                );
+            }
+            self.broadcast_bookmarks(cx);
+        }
+    }
+
+    fn broadcast_bookmarks(&self, cx: &mut Context<Self>) {
+        if self.bookmarks.is_empty()
+            && self
+                .tabs
+                .iter()
+                .all(|t| !matches!(t.kind, TabKind::Sftp(_)))
+        {
+            return;
+        }
+        let list = self.bookmarks.clone();
+        for tab in &self.tabs {
+            if let TabKind::Sftp(view) = &tab.kind {
+                let list = list.clone();
+                let _ = view.update(cx, |view, cx| view.set_bookmarks(list, cx));
+            }
+        }
+    }
+
+    fn first_sftp_view(&self) -> Option<Entity<SftpView>> {
+        self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Sftp(view) => Some(view.clone()),
+            _ => None,
+        })
+    }
+
+    /// 命令面板打开：清空查询、选中首项、聚焦搜索框。
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_locked() || self.store.needs_setup() || self.dialog.is_some() {
+            return;
+        }
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.palette_last_query.clear();
+        let input = self.palette_input.clone();
+        input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.focus_entity_input(&input, window, cx);
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.palette_enter_pending = false;
+        self.focus_root(window, cx);
+        cx.notify();
+    }
+
+    /// 按当前查询过滤出的可见命令项（浮层渲染与键盘导航共用）。
+    pub fn palette_visible_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let query = self.palette_input.read(cx).value().to_string();
+        let items = build_palette_items(self, cx);
+        filter_palette_items(&items, &query)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn palette_move(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let count = self.palette_visible_items(cx).len();
+        if count == 0 {
+            return;
+        }
+        let current = self.palette_selected.min(count - 1) as i32;
+        self.palette_selected = (current + delta).rem_euclid(count as i32) as usize;
+        cx.notify();
+    }
+
+    /// 执行当前选中项（回车路径：先关面板再执行，含打开对话框等需要 Window 的动作）。
+    pub fn run_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.palette_visible_items(cx);
+        if items.is_empty() {
+            return;
+        }
+        let index = self.palette_selected.min(items.len() - 1);
+        let action = items[index].action.clone();
+        self.activate_palette_action(action, window, cx);
+    }
+
+    /// 点击条目路径：关闭面板并执行动作。
+    pub fn activate_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(window, cx);
+        self.run_palette_action(action, window, cx);
+    }
+
+    fn run_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::SwitchTab(index) => self.select_tab(index, cx),
+            PaletteAction::OpenTerminal(host_id) => self.connect_host(&host_id, window, cx),
+            PaletteAction::OpenSftp(host_id) => self.open_sftp_tab(Some(host_id), None, window, cx),
+            PaletteAction::JumpBookmark(id) => self.jump_to_bookmark_by_id(&id, window, cx),
+            PaletteAction::BookmarkCurrent { side, add } => {
+                if let Some(view) = self.active_sftp_view() {
+                    view.update(cx, |view, cx| {
+                        if add {
+                            view.open_bookmark_dialog_current(side, window, cx);
+                        } else {
+                            view.remove_bookmark_current(side, cx);
+                        }
+                    });
+                }
+            }
+            PaletteAction::NewHost => self.open_host_dialog(None, window, cx),
+            PaletteAction::NewCredential => self.open_credential_dialog(None, window, cx),
+            PaletteAction::NewForward => self.open_forward_dialog(None, window, cx),
+            PaletteAction::QuickConnect => self.focus_quick_connect(window, cx),
+            PaletteAction::OpenWelcome => self.open_welcome_tab(cx),
+            PaletteAction::OpenSettings => self.open_settings_tab(cx),
+            PaletteAction::OpenSyncRecords => self.open_sync_records_window(window, cx),
+            PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::CloseActiveTab => self.close_active_tab(cx),
+            PaletteAction::LockVault => self.request_lock_vault(window, cx),
+        }
+    }
+
+    /// 跳转目录书签：本地跳到任一 SFTP 标签（优先当前）；远程跳到归属主机的
+    /// SFTP 标签，没有则先打开该主机的 SFTP（连接中排队跳转）。
+    fn jump_to_bookmark_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bookmark) = self.bookmarks.iter().find(|b| b.id == id).cloned() else {
+            return;
+        };
+        match bookmark.side {
+            BookmarkSide::Local => {
+                // 优先当前 SFTP 标签，否则任意已打开的 SFTP 标签。
+                let target = self.active_sftp_view().or_else(|| self.first_sftp_view());
+                match target {
+                    Some(view) => {
+                        let _ = view
+                            .update(cx, |view, cx| view.jump_to_bookmark(&bookmark, window, cx));
+                    }
+                    None => self.add_toast(
+                        ToastKind::Warning,
+                        "无 SFTP 标签页",
+                        "本地书签需要在 SFTP 标签页中跳转，请先打开任意 SFTP 会话。",
+                        cx,
+                    ),
+                }
+            }
+            BookmarkSide::Remote => {
+                // 先找已打开且归属匹配的 SFTP 标签。
+                let mut found: Option<(usize, Entity<SftpView>)> = None;
+                for (index, tab) in self.tabs.iter().enumerate() {
+                    if let TabKind::Sftp(view) = &tab.kind
+                        && bookmark
+                            .host_matches(view.read(cx).host_id.as_deref(), &view.read(cx).title)
+                    {
+                        found = Some((index, view.clone()));
+                        break;
+                    }
+                }
+                if let Some((index, view)) = found {
+                    self.active_tab = index;
+                    let _ =
+                        view.update(cx, |view, cx| view.jump_to_bookmark(&bookmark, window, cx));
+                    cx.notify();
+                    return;
+                }
+                // 没有现成标签：已保存主机直接打开 SFTP 并排队跳转。
+                if let Some(host_id) = bookmark.host_id.clone() {
+                    self.open_sftp_tab(Some(host_id), None, window, cx);
+                    if let Some(view) = self.active_sftp_view() {
+                        let _ = view
+                            .update(cx, |view, cx| view.jump_to_bookmark(&bookmark, window, cx));
+                    }
+                } else {
+                    self.add_toast(
+                        ToastKind::Warning,
+                        "未找到对应 SFTP 会话",
+                        format!(
+                            "书签「{}」属于快速连接 {}，请先打开该主机的 SFTP 会话后跳转。",
+                            bookmark.name, bookmark.host_label
+                        ),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------ 快捷键与按键处理
 
     pub fn handle_key_down(
@@ -2960,6 +3229,48 @@ impl LilacApp {
             return;
         }
 
+        // 2b. 命令面板打开时优先处理导航/确认/关闭，普通字符放行给搜索框输入。
+        if self.palette_open {
+            let clean = !modifiers.control && !modifiers.platform && !modifiers.alt;
+            if key == "escape" && clean {
+                cx.stop_propagation();
+                self.close_command_palette(window, cx);
+                return;
+            }
+            if cmd && !alt && key == "k" {
+                cx.stop_propagation();
+                self.close_command_palette(window, cx);
+                return;
+            }
+            if key == "enter" && clean {
+                cx.stop_propagation();
+                self.palette_enter_pending = true;
+                cx.notify();
+                return;
+            }
+            if key == "down" && !modifiers.control && !modifiers.alt {
+                cx.stop_propagation();
+                self.palette_move(1, cx);
+                return;
+            }
+            if key == "up" && !modifiers.control && !modifiers.alt {
+                cx.stop_propagation();
+                self.palette_move(-1, cx);
+                return;
+            }
+            if cmd && !alt && key == "n" {
+                cx.stop_propagation();
+                self.palette_move(1, cx);
+                return;
+            }
+            if cmd && !alt && key == "p" {
+                cx.stop_propagation();
+                self.palette_move(-1, cx);
+                return;
+            }
+            return;
+        }
+
         // 3. 输入回车
         if key == "enter" && !modifiers.control && !modifiers.platform && !modifiers.alt {
             if self.input_is_focused(&self.quick_connect.clone(), window, cx) {
@@ -3004,6 +3315,10 @@ impl LilacApp {
         }
         let terminal_focused = self.any_terminal_focused(window, cx);
         match key.as_str() {
+            "k" if !alt => {
+                cx.stop_propagation();
+                self.open_command_palette(window, cx);
+            }
             "n" if shift => {
                 cx.stop_propagation();
                 self.open_host_dialog(None, window, cx);
@@ -3055,6 +3370,13 @@ impl LilacApp {
 
 impl Render for LilacApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 命令面板回车（输入框订阅置标记）：在此（持有 Window）执行选中项。
+        if self.palette_enter_pending {
+            self.palette_enter_pending = false;
+            if self.palette_open {
+                self.run_palette_selected(window, cx);
+            }
+        }
         // 会话恢复的快速 SFTP 占位标签点了「重新连接」：在此（有 Window）弹密码询问。
         if let Some(pending) = self.pending_sftp_reconnect.take() {
             match pending {

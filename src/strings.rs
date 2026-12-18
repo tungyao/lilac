@@ -71,8 +71,7 @@ pub mod welcome {
     pub const FEATURE_TERM_TITLE: &str = "现代终端体验";
     pub const FEATURE_TERM_DESC: &str =
         "真彩色、OSC 52 复制、Kitty 键盘协议，适配 opencode 等 TUI 工具。";
-    pub const QUICK_HINTS: &str =
-        "快捷键：Ctrl+Shift+N 新建主机 · Ctrl+P 聚焦快速连接 · Ctrl+Shift+S 打开 SFTP";
+    pub const QUICK_HINTS: &str = "快捷键：Ctrl+K 命令面板 · Ctrl+Shift+N 新建主机 · Ctrl+P 聚焦快速连接 · Ctrl+Shift+S 打开 SFTP";
 }
 
 pub mod status {
@@ -256,6 +255,44 @@ pub mod sftp {
     pub const FAILED: &str = "失败";
     pub const CANCELED: &str = "已取消";
     pub const RUNNING: &str = "传输中";
+    pub const BOOKMARKS: &str = "书签";
+    pub const ADD_BOOKMARK: &str = "加入书签";
+    pub const REMOVE_BOOKMARK: &str = "移除书签";
+    pub const ADD_CURRENT_BOOKMARK: &str = "将当前目录加入书签";
+    pub const REMOVE_CURRENT_BOOKMARK: &str = "移除当前目录书签";
+    pub const BOOKMARK_NAME_TITLE: &str = "添加目录书签";
+    pub const BOOKMARK_NAME_PLACEHOLDER: &str = "书签名称";
+    pub const BOOKMARKS_EMPTY: &str = "暂无书签：在目录上右键可「加入书签」";
+    pub const BOOKMARK_CURRENT: &str = "当前";
+}
+
+pub mod palette {
+    pub const PLACEHOLDER: &str = "搜索标签页、主机、书签或命令…";
+    pub const GROUP_TABS: &str = "标签页";
+    pub const GROUP_HOSTS: &str = "主机";
+    pub const GROUP_BOOKMARKS: &str = "目录书签";
+    pub const GROUP_ACTIONS: &str = "命令";
+    pub const OPEN_TERMINAL: &str = "打开终端";
+    pub const OPEN_SFTP: &str = "打开 SFTP";
+    pub const NEW_HOST: &str = "新建主机";
+    pub const NEW_CREDENTIAL: &str = "新建凭据";
+    pub const NEW_FORWARD: &str = "新建转发";
+    pub const QUICK_CONNECT: &str = "快速连接";
+    pub const OPEN_WELCOME: &str = "欢迎页";
+    pub const OPEN_SETTINGS: &str = "设置";
+    pub const OPEN_SYNC_RECORDS: &str = "同步记录";
+    pub const TOGGLE_THEME: &str = "切换浅色 / 深色主题";
+    pub const CLOSE_TAB: &str = "关闭当前标签页";
+    pub const LOCK_VAULT: &str = "锁定保险库";
+    pub const ADD_LOCAL_BOOKMARK: &str = "将当前本地目录加入书签";
+    pub const ADD_REMOTE_BOOKMARK: &str = "将当前远程目录加入书签";
+    pub const REMOVE_LOCAL_BOOKMARK: &str = "移除当前本地目录书签";
+    pub const REMOVE_REMOTE_BOOKMARK: &str = "移除当前远程目录书签";
+    pub const HINT_NAV: &str = "↑↓ 选择";
+    pub const HINT_ENTER: &str = "回车确认";
+    pub const HINT_CLOSE: &str = "Esc 关闭";
+    pub const NO_RESULTS: &str = "没有匹配的命令、主机或书签";
+    pub const TITLEBAR_TRIGGER: &str = "命令面板";
 }
 
 pub mod settings {
