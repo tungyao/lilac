@@ -100,6 +100,7 @@ mod tests {
                         show_hidden: true,
                         sync_browse: false,
                         backup_enabled: true,
+                        verify_enabled: true,
                     },
                 }),
             ],

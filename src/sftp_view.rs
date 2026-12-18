@@ -12,7 +12,7 @@ use crate::editor_window::{
     EditorWindowEvent, EditorWindowView, ExternalOpener, classify_editor_bytes, find_in_path,
     next_editor_request_id, open_file_with,
 };
-use crate::models::{format_eta, format_size, format_speed, format_timestamp_short};
+use crate::models::{VerifyState, format_eta, format_size, format_speed, format_timestamp_short};
 use crate::sftp_backend::{
     ChecksumFileResult, ChecksumMethod, ChecksumTarget, EditorFileContent, MAX_TEXT_FILE_BYTES,
     RemoteEntryRow, SftpWorkerCommand, SftpWorkerEvent,
@@ -40,6 +40,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
+
+/// 全局传输中心用的 SFTP 工作器会话编号分配器（每个真实会话唯一）。
+static NEXT_SFTP_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_sftp_session_id() -> u64 {
+    NEXT_SFTP_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// 打开 SFTP 标签页所需的会话信息。
 #[derive(Clone, Debug)]
@@ -142,6 +149,13 @@ pub(crate) struct SftpPaneSession {
     pub show_hidden: bool,
     pub sync_browse: bool,
     pub backup_enabled: bool,
+    /// 传输完成后自动校验（旧会话文件无此字段时默认开启）。
+    #[serde(default = "default_true")]
+    pub verify_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 点击列头后的新排序：同一列切换方向，换列则以升序开始。
@@ -833,6 +847,8 @@ struct TransferItem {
     speed_bps: f64,
     eta_secs: Option<u64>,
     status: TransferStatus,
+    /// 传输后校验结果（队列行内徽标显示）。
+    verify: VerifyState,
     ticks: u32,
     mock: bool,
     batch: Option<TransferId>,
@@ -994,9 +1010,15 @@ pub struct SftpView {
     sync_browse: bool,
     /// 传输备份：覆盖目标前先备份已存在的目标文件并记录同步历史。
     backup_enabled: bool,
+    /// 传输后校验：每个文件完成后自动比对两端 SHA-256（默认开启）。
+    verify_enabled: bool,
+    /// 本视图工作器在全局传输中心中的会话编号（演示/未连接为 0）。
+    worker_session_id: u64,
     /// 最近一次交互的面板（Ctrl+A 全选等快捷键的作用对象）。
     active_side: PaneSide,
     transfers: Vec<TransferItem>,
+    /// 校验结果可能比快照先到达（小文件）：条目未生成时先存这里，建条目时取走。
+    pending_verify: HashMap<(TransferId, u64), VerifyState>,
     next_transfer_id: u64,
     dialog: Option<SftpDialog>,
     context_menu: Option<SftpContextMenu>,
@@ -1384,8 +1406,11 @@ impl SftpView {
             show_hidden: false,
             sync_browse: false,
             backup_enabled: true,
+            verify_enabled: true,
+            worker_session_id: 0,
             active_side: PaneSide::Local,
             transfers: Vec::new(),
+            pending_verify: HashMap::new(),
             next_transfer_id: 1,
             dialog: None,
             context_menu: None,
@@ -1430,6 +1455,7 @@ impl SftpView {
         view.real_connecting = true;
         view.real_connected = false;
         view.pending_cwd_sync = true;
+        view.worker_session_id = next_sftp_session_id();
         let journal_dir = sync_meta.data_dir.join("sftp-journal");
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SftpWorkerCommand>();
@@ -1445,6 +1471,7 @@ impl SftpView {
                 journal_dir,
                 parallel_files,
                 sync_meta,
+                view.worker_session_id,
             ));
         } else {
             view.real_connecting = false;
@@ -1482,6 +1509,7 @@ impl SftpView {
         view.show_hidden = pane.show_hidden;
         view.sync_browse = pane.sync_browse;
         view.backup_enabled = pane.backup_enabled;
+        view.verify_enabled = pane.verify_enabled;
         view.remote.error =
             Some("会话已恢复：此标签为快速连接，凭据未保存。点击「重新连接」输入密码继续。".into());
         view.pending_cwd_sync = true;
@@ -1637,6 +1665,7 @@ impl SftpView {
             show_hidden: self.show_hidden,
             sync_browse: self.sync_browse,
             backup_enabled: self.backup_enabled,
+            verify_enabled: self.verify_enabled,
         }
     }
 
@@ -1651,6 +1680,7 @@ impl SftpView {
         self.show_hidden = pane.show_hidden;
         self.sync_browse = pane.sync_browse;
         self.backup_enabled = pane.backup_enabled;
+        self.verify_enabled = pane.verify_enabled;
         self.local.sort = pane.local_sort;
         self.remote.sort = pane.remote_sort;
         if !pane.local_cwd.is_empty() && pane.local_cwd != self.local.cwd {
@@ -1807,6 +1837,43 @@ impl SftpView {
             SftpWorkerEvent::Transfers { snapshot } => {
                 self.apply_transfer_snapshot(snapshot, cx);
             }
+            SftpWorkerEvent::TransferVerified {
+                batch,
+                file_key,
+                state,
+            } => {
+                let mut notice: Option<(ToastKind, String, String)> = None;
+                let mut matched = false;
+                for item in self.transfers.iter_mut() {
+                    if item.batch == Some(batch) && item.file_key == Some(file_key) {
+                        matched = true;
+                        item.verify = state.clone();
+                        notice = match &state {
+                            VerifyState::Mismatch { local, remote } => Some((
+                                ToastKind::Error,
+                                format!("传输校验不一致 · {}", item.name),
+                                format!(
+                                    "本地摘要 {local} ≠ 远端摘要 {remote}。文件可能损坏或已被改动，请重新传输。"
+                                ),
+                            )),
+                            VerifyState::Unavailable(reason) => Some((
+                                ToastKind::Warning,
+                                format!("无法自动校验 · {}", item.name),
+                                reason.clone(),
+                            )),
+                            _ => None,
+                        };
+                    }
+                }
+                if !matched {
+                    // 快照还没生成该条目（校验可能抢在 120ms 节拍前完成），
+                    // 先存待定表，apply_transfer_snapshot 建条目时取走。
+                    self.pending_verify.insert((batch, file_key), state);
+                }
+                if let Some((kind, title, message)) = notice {
+                    self.emit_toast(kind, title, message, cx);
+                }
+            }
             SftpWorkerEvent::SyncRecordsChanged => {
                 cx.emit(SftpViewEvent::SyncRecordsChanged);
             }
@@ -1936,6 +2003,8 @@ impl SftpView {
                 let was_finished = existing
                     .map(|t| !matches!(t.status, TransferStatus::Running))
                     .unwrap_or(false);
+                let prev_verify = existing.map(|t| t.verify.clone());
+                let arrived_verify = self.pending_verify.remove(&(view.id, file.file_id.0));
                 let status = match file.state {
                     FileState::Pending | FileState::Running => TransferStatus::Running,
                     FileState::Completed => TransferStatus::Done,
@@ -1966,6 +2035,28 @@ impl SftpView {
                         _ => {}
                     }
                 }
+                // 快照每 120ms 重建列表：校验状态须按 (batch, file) 沿用上一份，
+                // 新出现的已完成文件若启用校验则先进 Checking（后端随后回报终态）。
+                let verify = match arrived_verify {
+                    Some(state) => state,
+                    None => match prev_verify {
+                        Some(VerifyState::Pending)
+                            if self.verify_enabled && matches!(status, TransferStatus::Done) =>
+                        {
+                            VerifyState::Checking
+                        }
+                        Some(prev) => prev,
+                        None => {
+                            if !self.verify_enabled {
+                                VerifyState::Off
+                            } else if matches!(status, TransferStatus::Done) {
+                                VerifyState::Checking
+                            } else {
+                                VerifyState::Pending
+                            }
+                        }
+                    },
+                };
                 new_items.push(TransferItem {
                     id,
                     direction,
@@ -1977,6 +2068,7 @@ impl SftpView {
                     speed_bps: file.speed_bps,
                     eta_secs: file.eta_secs,
                     status,
+                    verify,
                     ticks: 0,
                     mock: false,
                     batch: Some(view.id),
@@ -2011,6 +2103,11 @@ impl SftpView {
                 cx,
             );
         }
+    }
+
+    /// 全局传输中心用的工作器会话编号（真实会话非 0，演示/未连接为 0）。
+    pub(crate) fn worker_session_id(&self) -> u64 {
+        self.worker_session_id
     }
 
     pub fn tab_title(&self) -> String {
@@ -2264,6 +2361,27 @@ impl SftpView {
                 ToastKind::Warning,
                 "传输备份已关闭",
                 "覆盖目标文件前不再备份，已有目标文件将被跳过或覆盖。",
+                cx,
+            );
+        }
+        cx.emit(SftpViewEvent::SessionStateChanged);
+        cx.notify();
+    }
+
+    fn toggle_verify(&mut self, cx: &mut Context<Self>) {
+        self.verify_enabled = !self.verify_enabled;
+        if self.verify_enabled {
+            self.emit_toast(
+                ToastKind::Success,
+                "传输后校验已开启",
+                "每个文件传输完成后将自动比对两端 SHA-256；远端优先在服务器上直接计算摘要，不重复传输文件内容。",
+                cx,
+            );
+        } else {
+            self.emit_toast(
+                ToastKind::Info,
+                "传输后校验已关闭",
+                "新发起的传输不再自动比对摘要；仍在进行的传输不受影响。",
                 cx,
             );
         }
@@ -3438,11 +3556,13 @@ impl SftpView {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(&self.local.cwd));
             let backup = self.backup_enabled;
+            let verify = self.verify_enabled;
             self.send_worker(SftpWorkerCommand::Upload {
                 sources,
                 dest_dir,
                 local_dir,
                 backup,
+                verify,
             });
             cx.notify();
             return;
@@ -3550,11 +3670,13 @@ impl SftpView {
             }
             let remote_dir = self.remote.cwd.clone();
             let backup = self.backup_enabled;
+            let verify = self.verify_enabled;
             self.send_worker(SftpWorkerCommand::Download {
                 sources,
                 local_dir,
                 remote_dir,
                 backup,
+                verify,
             });
             cx.notify();
             return;
@@ -3645,6 +3767,13 @@ impl SftpView {
             speed_bps: 0.0,
             eta_secs: None,
             status: TransferStatus::Running,
+            verify: if self.demo {
+                VerifyState::Skipped
+            } else if self.verify_enabled {
+                VerifyState::Pending
+            } else {
+                VerifyState::Off
+            },
             ticks: 0,
             mock: self.demo,
             batch: None,
@@ -3705,6 +3834,10 @@ impl SftpView {
             };
             if item.transferred >= item.total {
                 item.status = TransferStatus::Done;
+                if item.mock {
+                    // 演示会话不写真实磁盘，校验直接跳过。
+                    item.verify = VerifyState::Skipped;
+                }
                 item.speed_bps = 0.0;
                 item.eta_secs = None;
                 finished.push((
@@ -5943,6 +6076,28 @@ impl SftpView {
                                 .overflow_hidden()
                                 .child(stats),
                         )
+                        .child({
+                            let (verify_text, verify_color) = match &item.verify {
+                                VerifyState::Ok { .. } => (S::VERIFY_OK, theme.success),
+                                VerifyState::Checking => (S::VERIFY_CHECKING, theme.primary),
+                                VerifyState::Pending => (S::VERIFY_PENDING, theme.muted_foreground),
+                                VerifyState::Mismatch { .. } => (S::VERIFY_MISMATCH, theme.danger),
+                                VerifyState::Unavailable(_) => {
+                                    (S::VERIFY_UNAVAILABLE, theme.warning)
+                                }
+                                VerifyState::Skipped => (S::VERIFY_SKIPPED, theme.muted_foreground),
+                                VerifyState::Off => ("", theme.muted_foreground),
+                            };
+                            div()
+                                .w(px(66.))
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(verify_color)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(verify_text)
+                        })
                         .child(
                             icon_button(("sftp-cancel", id as usize), IconName::X, 13., cx)
                                 .when(!cancel_enabled, |s| s.opacity(0.3))
@@ -6171,6 +6326,7 @@ impl Render for SftpView {
         let demo = self.demo;
         let sync_browse = self.sync_browse;
         let backup_enabled = self.backup_enabled;
+        let verify_enabled = self.verify_enabled;
         let sync_bg = if sync_browse {
             theme.accent
         } else {
@@ -6189,6 +6345,18 @@ impl Render for SftpView {
             theme.muted.opacity(0.55)
         };
         let backup_fg = if backup_enabled {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        let verify_bg = if verify_enabled {
+            theme
+                .primary
+                .opacity(if theme.is_dark() { 0.28 } else { 0.12 })
+        } else {
+            theme.muted.opacity(0.55)
+        };
+        let verify_fg = if verify_enabled {
             theme.primary
         } else {
             theme.muted_foreground
@@ -6287,6 +6455,33 @@ impl Render for SftpView {
                         cx,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_backup(cx))),
+            )
+            .child(
+                div()
+                    .id("sftp-toggle-verify")
+                    .h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .bg(verify_bg)
+                    .hover(move |s| s.opacity(0.9))
+                    .child(icon(IconName::BadgeCheck, 13., verify_fg))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(verify_fg)
+                            .child(S::VERIFY_TOGGLE),
+                    )
+                    .child(switch_track(
+                        ("sftp-verify-switch", 0u64),
+                        verify_enabled,
+                        cx,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_verify(cx))),
             );
 
         let local_pane = self.render_pane(PaneSide::Local, window, cx);

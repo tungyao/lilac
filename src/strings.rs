@@ -236,6 +236,13 @@ pub mod sftp {
     pub const QUEUE_EMPTY: &str = "暂无传输任务 — 选择文件后点击「上传」或「下载」";
     pub const CLEAR_DONE: &str = "清除已完成";
     pub const CANCEL_ALL: &str = "全部取消";
+    pub const VERIFY_TOGGLE: &str = "传输后校验";
+    pub const VERIFY_OK: &str = "已校验";
+    pub const VERIFY_CHECKING: &str = "校验中…";
+    pub const VERIFY_PENDING: &str = "待校验";
+    pub const VERIFY_MISMATCH: &str = "校验不一致";
+    pub const VERIFY_UNAVAILABLE: &str = "无法校验";
+    pub const VERIFY_SKIPPED: &str = "未校验";
     pub const NEW_FOLDER_TITLE: &str = "新建文件夹";
     pub const RENAME_TITLE: &str = "重命名";
     pub const DELETE_TITLE: &str = "确认删除";

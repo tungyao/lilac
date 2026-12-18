@@ -29,6 +29,46 @@ impl ProxyKindUi {
     }
 }
 
+/// 单个传输文件的校验结果（传输完成后自动比对两端 SHA-256）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VerifyState {
+    /// 未启用校验（开关关闭）。
+    #[default]
+    Off,
+    /// 已完成传输，等待校验开始。
+    Pending,
+    /// 正在计算两端摘要。
+    Checking,
+    /// 两端摘要一致（`digest` 为完整小写十六进制摘要）。
+    Ok { digest: String },
+    /// 两端摘要不一致。
+    Mismatch { local: String, remote: String },
+    /// 无法校验（本地或远端摘要不可用，附原因）。
+    Unavailable(String),
+    /// 跳过校验（如演示会话）。
+    Skipped,
+}
+
+impl VerifyState {
+    /// 是否已进入终态，不再变化（全局传输中心的自动清理条件用）。
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, VerifyState::Pending | VerifyState::Checking)
+    }
+
+    /// 简短徽标文案（`Off` 时界面不显示徽标）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            VerifyState::Off => "",
+            VerifyState::Pending => "待校验",
+            VerifyState::Checking => "校验中…",
+            VerifyState::Ok { .. } => "已校验",
+            VerifyState::Mismatch { .. } => "校验不一致",
+            VerifyState::Unavailable(_) => "无法校验",
+            VerifyState::Skipped => "未校验",
+        }
+    }
+}
+
 /// 主机连接路线（UI 侧）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HostRouteUi {

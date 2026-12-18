@@ -8,11 +8,12 @@
 
 use crate::backend::Store;
 use crate::models::{
-    ForwardKindUi, ForwardRuleUi, HostAuthUi, HostEntry, HostRouteUi, ProxyKindUi,
+    ForwardKindUi, ForwardRuleUi, HostAuthUi, HostEntry, HostRouteUi, ProxyKindUi, VerifyState,
 };
 use crate::terminal_pane::{SessionCommand, TerminalStatus};
 use crate::toast::ToastKind;
 use async_trait::async_trait;
+use lilac_sftp::TransferId;
 use lilac_ssh::{
     AuthMethod, ConnectOptions, Connection, Endpoint, ForwardHandle, ForwardKind as SshForwardKind,
     ForwardSpec, HostKeyStatus, JumpHop, KeyboardInteractivePrompt, PasswordPrompt, Prompts,
@@ -74,6 +75,13 @@ pub enum UiEvent {
     },
     /// 周期触发的用户态内存完整性扫描。
     SecuritySweep,
+    /// SFTP 会话的单文件传输校验状态更新（全局传输中心镜像用）。
+    TransferVerified {
+        session_id: u64,
+        batch: TransferId,
+        file_key: u64,
+        state: VerifyState,
+    },
 }
 
 /// 准备好的连接参数（全部可 `Send` 到 Tokio 任务）。

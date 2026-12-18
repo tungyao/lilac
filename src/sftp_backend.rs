@@ -5,17 +5,20 @@
 //! 工作器运行在全局 Tokio 运行时上，通过命令/事件通道与 `SftpView` 通信；
 //! 主机密钥确认、缺失密码等交互复用 `ssh_backend::ChannelPrompts`（经应用级对话框）。
 
+use crate::models::VerifyState;
 use crate::ssh_backend::{ChannelPrompts, PreparedConnection, UiEvent, describe_ssh_error};
 use crate::sync_records::{self, SyncDirection, SyncRecord, SyncRecordFile, SyncSessionMeta};
 use crate::toast::ToastKind;
 use base64::Engine as _;
 use lilac_sftp::{
-    ChecksumAlgorithm, ConflictPolicy, EntryKind, SftpClient, SftpConfig, SftpEntry, TransferId,
-    TransferManager, TransferRequest, TransferView,
+    ChecksumAlgorithm, ChecksumHasher, ConflictPolicy, EntryKind, FileState, SftpClient,
+    SftpConfig, SftpEntry, TransferDirection, TransferEvent, TransferId, TransferManager,
+    TransferRequest, TransferView,
 };
 use lilac_ssh::{Connection, Prompts};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -40,12 +43,16 @@ pub enum SftpWorkerCommand {
         dest_dir: String,
         local_dir: PathBuf,
         backup: bool,
+        /// 传输完成后自动校验（两端 SHA-256 比对）。
+        verify: bool,
     },
     Download {
         sources: Vec<String>,
         local_dir: PathBuf,
         remote_dir: String,
         backup: bool,
+        /// 传输完成后自动校验（两端 SHA-256 比对）。
+        verify: bool,
     },
     /// 将本地备份文件恢复到远端原始目标路径。
     RestoreFile {
@@ -165,6 +172,12 @@ pub enum SftpWorkerEvent {
     },
     Transfers {
         snapshot: Vec<TransferView>,
+    },
+    /// 单个文件的传输后校验状态更新（Checking → 终态）。
+    TransferVerified {
+        batch: TransferId,
+        file_key: u64,
+        state: VerifyState,
     },
     /// 同步记录索引发生变化（新建记录 / 恢复完成）。
     SyncRecordsChanged,
@@ -419,10 +432,14 @@ async fn teardown_sftp_session(
     client: &mut Option<Arc<SftpClient>>,
     manager: &mut Option<TransferManager>,
     forwarder_stop: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    verifier_stop: &mut Option<tokio::sync::oneshot::Sender<()>>,
     latency_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     if let Some(handle) = latency_handle.take() {
         handle.abort();
+    }
+    if let Some(stop) = verifier_stop.take() {
+        let _ = stop.send(());
     }
     if let Some(stop) = forwarder_stop.take() {
         let _ = stop.send(());
@@ -503,6 +520,153 @@ fn spawn_transfer_forwarder(
                         }
                     }
                 }
+            }
+        }
+    });
+    stop_tx
+}
+
+/// 纯函数：由两端摘要得出校验结果（便于单测）。
+fn verify_outcome(
+    local: Option<String>,
+    remote: Option<String>,
+    remote_error: Option<String>,
+) -> VerifyState {
+    match (local, remote) {
+        (Some(l), Some(r)) if l == r => VerifyState::Ok { digest: r },
+        (Some(l), Some(r)) => VerifyState::Mismatch {
+            local: l,
+            remote: r,
+        },
+        (_, None) => {
+            VerifyState::Unavailable(remote_error.unwrap_or_else(|| "远端未返回文件摘要".into()))
+        }
+        (None, _) => VerifyState::Unavailable("无法读取本地文件计算摘要".into()),
+    }
+}
+
+/// 流式计算本地文件 SHA-256（不把整文件载入内存）。
+async fn local_file_sha256(path: &str) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let mut hasher = ChecksumHasher::new(ChecksumAlgorithm::Sha256);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize_hex())
+}
+
+/// 校验单个已完成文件：本地流式算摘要 + 远端摘要（优先服务器直算，
+/// 工具缺失时回退 `lilac-sum` 助手或 SFTP 流式，见 `checksum_remote_or_fallback`）。
+async fn verify_completed_file(
+    conn: Option<&Connection>,
+    client: &Arc<SftpClient>,
+    direction: TransferDirection,
+    source: &str,
+    target: &str,
+) -> VerifyState {
+    let (local_path, remote_path) = match direction {
+        // 上传：源是本地、目标是远端；下载反之。
+        TransferDirection::Upload => (source, target),
+        TransferDirection::Download => (target, source),
+    };
+    let local = local_file_sha256(local_path).await;
+    let name = remote_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(remote_path)
+        .to_string();
+    let (_method, results) = checksum_remote_or_fallback(
+        conn,
+        client,
+        vec![ChecksumTarget {
+            name,
+            path: remote_path.to_string(),
+            is_dir: false,
+        }],
+        ChecksumAlgorithm::Sha256,
+    )
+    .await;
+    let (remote, remote_error) = match results.into_iter().next() {
+        Some(r) => (r.digest, r.error),
+        None => (None, None),
+    };
+    verify_outcome(local, remote, remote_error)
+}
+
+/// 监听批次完成事件，为每个成功文件做传输后校验；结果同时发给 SftpView
+/// （队列面板徽标）与 App 级 UiEvent 通道（全局传输中心镜像）。
+fn spawn_transfer_verifier(
+    manager: TransferManager,
+    conn: Option<Arc<Connection>>,
+    client: Arc<SftpClient>,
+    verify_enabled: Arc<AtomicBool>,
+    event_tx: UnboundedSender<SftpWorkerEvent>,
+    app_event_tx: UnboundedSender<UiEvent>,
+    session_id: u64,
+) -> tokio::sync::oneshot::Sender<()> {
+    let mut rx = manager.subscribe();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = &mut stop_rx => break,
+                event = rx.recv() => match event {
+                    Ok(e) => e,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            let TransferEvent::BatchFinished { id, result } = event else {
+                continue;
+            };
+            if !verify_enabled.load(Ordering::Relaxed) || result.files_completed == 0 {
+                continue;
+            }
+            let Some(view) = manager.snapshot().into_iter().find(|v| v.id == id) else {
+                continue;
+            };
+            let direction = view.direction;
+            for file in view.files {
+                if file.state != FileState::Completed {
+                    continue;
+                }
+                let file_key = file.file_id.0;
+                let _ = event_tx.send(SftpWorkerEvent::TransferVerified {
+                    batch: id,
+                    file_key,
+                    state: VerifyState::Checking,
+                });
+                let _ = app_event_tx.send(UiEvent::TransferVerified {
+                    session_id,
+                    batch: id,
+                    file_key,
+                    state: VerifyState::Checking,
+                });
+                let state = verify_completed_file(
+                    conn.as_deref(),
+                    &client,
+                    direction,
+                    &file.source,
+                    &file.target,
+                )
+                .await;
+                let _ = event_tx.send(SftpWorkerEvent::TransferVerified {
+                    batch: id,
+                    file_key,
+                    state: state.clone(),
+                });
+                let _ = app_event_tx.send(UiEvent::TransferVerified {
+                    session_id,
+                    batch: id,
+                    file_key,
+                    state,
+                });
             }
         }
     });
@@ -1561,7 +1725,9 @@ pub async fn run_sftp_worker(
     journal_dir: PathBuf,
     parallel_files: usize,
     sync_meta: SyncSessionMeta,
+    session_id: u64,
 ) {
+    let app_event_tx_clone = app_event_tx.clone();
     let prompts: Arc<dyn Prompts> = Arc::new(ChannelPrompts {
         term_id: "sftp".into(),
         event_tx: app_event_tx,
@@ -1574,7 +1740,10 @@ pub async fn run_sftp_worker(
     let mut client: Option<Arc<SftpClient>> = None;
     let mut manager: Option<TransferManager> = None;
     let mut forwarder_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut verifier_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut latency_handle: Option<tokio::task::JoinHandle<()>> = None;
+    // 当前传输是否在完成后做自动校验（由 Upload/Download 命令携带的开关更新）。
+    let verify_enabled = Arc::new(AtomicBool::new(true));
 
     // 首次连接（Connected 后由 UI 按当前/主目录发起 ListDir，以便重连时保目录）
     match establish(&prepared, prompts.clone(), config.clone()).await {
@@ -1584,11 +1753,20 @@ pub async fn run_sftp_worker(
                 conn_arc.clone(),
                 event_tx.clone(),
             ));
-            conn = Some(conn_arc);
+            conn = Some(conn_arc.clone());
             client = Some(client_arc.clone());
             let mgr = TransferManager::new(client_arc.clone());
             manager = Some(mgr.clone());
-            forwarder_stop = Some(spawn_transfer_forwarder(mgr, event_tx.clone()));
+            forwarder_stop = Some(spawn_transfer_forwarder(mgr.clone(), event_tx.clone()));
+            verifier_stop = Some(spawn_transfer_verifier(
+                mgr.clone(),
+                Some(conn_arc.clone()),
+                client_arc.clone(),
+                verify_enabled.clone(),
+                event_tx.clone(),
+                app_event_tx_clone.clone(),
+                session_id,
+            ));
             let _ = event_tx.send(SftpWorkerEvent::Connected { home });
         }
         Err(message) => {
@@ -1606,7 +1784,7 @@ pub async fn run_sftp_worker(
             // 使「重新连接」按钮在远端主动 close 之后始终可用。
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
                 if conn.as_ref().is_some_and(|c| c.is_closed()) {
-                    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop, &mut latency_handle).await;
+                    teardown_sftp_session(&mut conn, &mut client, &mut manager, &mut forwarder_stop, &mut verifier_stop, &mut latency_handle).await;
                     let _ = event_tx.send(SftpWorkerEvent::Disconnected {
                         message: DISCONNECTED_MESSAGE.into(),
                     });
@@ -1623,6 +1801,7 @@ pub async fn run_sftp_worker(
                     &mut client,
                     &mut manager,
                     &mut forwarder_stop,
+                    &mut verifier_stop,
                     &mut latency_handle,
                 )
                 .await;
@@ -1633,11 +1812,21 @@ pub async fn run_sftp_worker(
                             conn_arc.clone(),
                             event_tx.clone(),
                         ));
-                        conn = Some(conn_arc);
+                        conn = Some(conn_arc.clone());
                         client = Some(client_arc.clone());
                         let mgr = TransferManager::new(client_arc.clone());
                         manager = Some(mgr.clone());
-                        forwarder_stop = Some(spawn_transfer_forwarder(mgr, event_tx.clone()));
+                        forwarder_stop =
+                            Some(spawn_transfer_forwarder(mgr.clone(), event_tx.clone()));
+                        verifier_stop = Some(spawn_transfer_verifier(
+                            mgr.clone(),
+                            Some(conn_arc.clone()),
+                            client_arc.clone(),
+                            verify_enabled.clone(),
+                            event_tx.clone(),
+                            app_event_tx_clone.clone(),
+                            session_id,
+                        ));
                         let _ = event_tx.send(SftpWorkerEvent::Connected { home });
                     }
                     Err(message) => {
@@ -1725,6 +1914,7 @@ pub async fn run_sftp_worker(
                                 &mut client,
                                 &mut manager,
                                 &mut forwarder_stop,
+                                &mut verifier_stop,
                                 &mut latency_handle,
                             )
                             .await;
@@ -1777,7 +1967,9 @@ pub async fn run_sftp_worker(
                         dest_dir,
                         local_dir,
                         backup,
+                        verify,
                     } => {
+                        verify_enabled.store(verify, Ordering::Relaxed);
                         let Some(mgr) = manager.as_ref() else {
                             continue;
                         };
@@ -1877,7 +2069,9 @@ pub async fn run_sftp_worker(
                         local_dir,
                         remote_dir,
                         backup,
+                        verify,
                     } => {
+                        verify_enabled.store(verify, Ordering::Relaxed);
                         let Some(mgr) = manager.as_ref() else {
                             continue;
                         };
@@ -2085,6 +2279,7 @@ pub async fn run_sftp_worker(
         &mut client,
         &mut manager,
         &mut forwarder_stop,
+        &mut verifier_stop,
         &mut latency_handle,
     )
     .await;
@@ -2093,6 +2288,52 @@ pub async fn run_sftp_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_outcome_cases() {
+        let d = "ab12".to_string();
+        assert_eq!(
+            verify_outcome(Some(d.clone()), Some(d.clone()), None),
+            VerifyState::Ok { digest: d.clone() }
+        );
+        assert_eq!(
+            verify_outcome(Some("aa".into()), Some("bb".into()), None),
+            VerifyState::Mismatch {
+                local: "aa".into(),
+                remote: "bb".into()
+            }
+        );
+        assert_eq!(
+            verify_outcome(Some(d.clone()), None, Some("远端无工具".into())),
+            VerifyState::Unavailable("远端无工具".into())
+        );
+        assert_eq!(
+            verify_outcome(None, Some(d), None),
+            VerifyState::Unavailable("无法读取本地文件计算摘要".into())
+        );
+        assert!(VerifyState::Ok { digest: "x".into() }.is_terminal());
+        assert!(!VerifyState::Checking.is_terminal());
+        assert!(!VerifyState::Pending.is_terminal());
+    }
+
+    #[test]
+    fn local_file_sha256_matches_known_vector() {
+        let dir = std::env::temp_dir().join(format!("lilac-verify-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let digest = runtime.block_on(local_file_sha256(path.to_str().unwrap()));
+        // SHA-256("abc") 的标准测试向量。
+        assert_eq!(
+            digest.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn remote_checksum_command_parsing_and_quoting() {

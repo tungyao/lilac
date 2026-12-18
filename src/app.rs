@@ -1810,6 +1810,10 @@ impl LilacApp {
                 title,
                 message,
             } => self.add_toast(kind, title, message, cx),
+            UiEvent::TransferVerified { .. } => {
+                // 全局传输中心在后续接线；当前仅由 SftpView 队列面板展示校验结果。
+                cx.notify();
+            }
         }
     }
 
