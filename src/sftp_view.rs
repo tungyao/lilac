@@ -7,6 +7,10 @@
 //! - 中间：上传 / 下载箭头按钮
 //! - 底部：传输队列（逐文件进度条、速度、ETA、取消、清除）
 
+use crate::editor_window::{
+    EditorWindowEvent, EditorWindowView, ExternalOpener, find_in_path, next_editor_request_id,
+    open_file_with,
+};
 use crate::models::{format_eta, format_size, format_speed, format_timestamp_short};
 use crate::sftp_backend::{
     ChecksumFileResult, ChecksumMethod, ChecksumTarget, MAX_TEXT_FILE_BYTES, RemoteEntryRow,
@@ -19,18 +23,17 @@ use crate::theme::soft_shadow;
 use crate::toast::ToastKind;
 use crate::widgets::{icon, icon_button, pill, switch_track};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable as _;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState as CodeEditorState, Input, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lilac_sftp::{ChecksumAlgorithm, ChecksumHasher, FileState, TransferId, TransferView};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -211,11 +214,11 @@ fn remap_selection_by_name(
 // ------------------------------------------------------------ 内置文本编辑器
 
 /// 可在内置编辑器中打开的常见文本扩展名（无扩展名文件不自动进入编辑器）。
-fn is_editable_text_file(name: &str) -> bool {
+pub(crate) fn is_editable_text_file(name: &str) -> bool {
     text_language_for(name).is_some()
 }
 
-fn text_language_for(name: &str) -> Option<&'static str> {
+pub(crate) fn text_language_for(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     let ext = match lower.rfind('.') {
         Some(0) | None => return None,
@@ -266,31 +269,47 @@ fn validate_text_bytes(bytes: &[u8]) -> Result<String, String> {
         .map_err(|_| "该文件不是有效的 UTF-8 文本（暂不支持 GBK 等编码）。".into())
 }
 
+/// 右键「用外部编辑器打开」待处理的远端文件（读取完成后写临时文件并打开）。
 #[derive(Clone)]
-enum EditorSource {
-    Local(PathBuf),
-    Remote(String),
+struct ExternalOpen {
+    remote_path: String,
+    name: String,
+    opener: ExternalOpener,
 }
 
-struct TextEditorState {
-    source: EditorSource,
-    name: String,
-    /// 完整路径展示（本地绝对路径 / 远程路径）。
-    path_label: String,
-    input: Entity<CodeEditorState>,
-    /// 打开时（或上次保存后）的原文；与当前内容比较得出脏标记。
-    original: String,
-    /// 远端读取中，或者保存中。
-    loading: bool,
-    saving: bool,
-    /// 已发起的远端保存请求号（用于匹配完成事件）。
-    save_request_id: Option<u64>,
-    /// 保存成功后自动关闭编辑器（「保存并关闭」路径）。
-    close_after_save: bool,
-    error: Option<String>,
-    confirm_close: bool,
-    /// 远端读取完成后待填入编辑器的内容（在下一次渲染时注入，此时有 Window）。
-    pending_content: Option<String>,
+/// 监听临时文件：外部编辑器改动落盘后把新内容投递给 SftpView 写回远端。
+fn watch_external_file(
+    temp_path: PathBuf,
+    remote_path: String,
+    original: Vec<u8>,
+    ev_tx: UnboundedSender<SftpWorkerEvent>,
+) {
+    std::thread::spawn(move || {
+        let mut last = original;
+        loop {
+            std::thread::sleep(Duration::from_millis(1000));
+            let Ok(bytes) = std::fs::read(&temp_path) else {
+                break;
+            };
+            if bytes == last {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            let Ok(bytes2) = std::fs::read(&temp_path) else {
+                break;
+            };
+            if bytes2 != last {
+                let sent = ev_tx.send(SftpWorkerEvent::ExternalFileEdited {
+                    remote_path: remote_path.clone(),
+                    content: bytes2.clone(),
+                });
+                if sent.is_err() {
+                    break;
+                }
+                last = bytes2;
+            }
+        }
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -976,9 +995,20 @@ pub struct SftpView {
     /// 收到新的远端路径后，在下一次渲染时同步到路径输入框。
     pending_cwd_sync: bool,
     last_done_count: usize,
-    /// 内置文本编辑器（打开时整页替换双栏，仍在同一 SFTP 标签内）。
-    editor: Option<TextEditorState>,
-    editor_request_seq: u64,
+    /// 工作器事件发送端（供外部编辑监听线程投递修改事件）。
+    event_tx: Option<UnboundedSender<SftpWorkerEvent>>,
+    /// 等待远端读取完成的独立编辑器窗口（request_id -> 实体）。
+    editor_loads: HashMap<u64, Entity<EditorWindowView>>,
+    /// 等待远端保存完成的独立编辑器窗口（request_id -> 实体）。
+    editor_saves: HashMap<u64, Entity<EditorWindowView>>,
+    /// 等待读取以便用外部编辑器打开的远端文件。
+    external_pending: HashMap<u64, ExternalOpen>,
+    /// 外部编辑修改正在写回的请求号（完成后仅提示，不转发窗口）。
+    external_saves: HashSet<u64>,
+    /// 独立编辑器窗口句柄（entity_id -> handle）。
+    editor_handles: HashMap<EntityId, AnyWindowHandle>,
+    /// 独立编辑器窗口事件订阅（保活）。
+    editor_subs: Vec<Subscription>,
 }
 
 impl EventEmitter<SftpViewEvent> for SftpView {}
@@ -1205,6 +1235,13 @@ fn finalize_checksum_results(
     summaries
 }
 
+fn context_selected_row(this: &SftpView, side: PaneSide) -> Option<FileRow> {
+    match side {
+        PaneSide::Local => this.local.single_selection().map(|(_, r)| r.clone()),
+        PaneSide::Remote => this.remote.single_selection().map(|(_, r)| r.clone()),
+    }
+}
+
 fn sftp_context_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -1336,8 +1373,13 @@ impl SftpView {
             real_connected: false,
             pending_cwd_sync: false,
             last_done_count: 0,
-            editor: None,
-            editor_request_seq: 0,
+            event_tx: None,
+            editor_loads: HashMap::new(),
+            editor_saves: HashMap::new(),
+            external_pending: HashMap::new(),
+            external_saves: HashSet::new(),
+            editor_handles: HashMap::new(),
+            editor_subs: Vec::new(),
         }
     }
 
@@ -1365,6 +1407,7 @@ impl SftpView {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SftpWorkerCommand>();
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<SftpWorkerEvent>();
         view.worker_tx = Some(cmd_tx.clone());
+        view.event_tx = Some(ev_tx.clone());
         if let Some(handle) = crate::runtime::handle() {
             handle.spawn(crate::sftp_backend::run_sftp_worker(
                 prepared,
@@ -1615,76 +1658,69 @@ impl SftpView {
             }
             SftpWorkerEvent::TextLoaded {
                 request_id,
-                path,
+                path: _,
                 result,
             } => {
-                let matches = self
-                    .editor
-                    .as_ref()
-                    .is_some_and(|ed| ed.loading && ed.path_label == path);
-                let _ = request_id;
-                if matches {
-                    match result {
-                        Ok(content) => {
-                            if let Some(ed) = self.editor.as_mut() {
-                                ed.original = content.clone();
-                                ed.pending_content = Some(content);
-                                ed.loading = false;
-                                ed.error = None;
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(ed) = self.editor.as_mut() {
-                                ed.loading = false;
-                                ed.error = Some(err);
-                            }
-                        }
-                    }
+                if let Some(entity) = self.editor_loads.remove(&request_id) {
+                    let _ = entity.update(cx, |view, cx| match result {
+                        Ok(content) => view.on_remote_loaded(content, cx),
+                        Err(err) => view.on_remote_load_error(err, cx),
+                    });
+                } else if let Some(ext) = self.external_pending.remove(&request_id) {
+                    self.handle_external_loaded(ext, result, cx);
                 }
             }
             SftpWorkerEvent::TextSaved {
                 request_id,
-                path: _,
+                path,
                 result,
             } => {
-                let is_current = self
-                    .editor
-                    .as_ref()
-                    .is_some_and(|ed| ed.save_request_id == Some(request_id));
-                if is_current {
-                    let close_after = self
-                        .editor
-                        .as_ref()
-                        .map(|ed| ed.close_after_save)
-                        .unwrap_or(false);
+                if let Some(entity) = self.editor_saves.remove(&request_id) {
+                    let _ = entity.update(cx, |view, cx| view.on_remote_saved(result, cx));
+                } else if self.external_saves.remove(&request_id) {
                     match result {
                         Ok(()) => {
-                            if let Some(ed) = self.editor.as_mut() {
-                                ed.saving = false;
-                                ed.save_request_id = None;
-                                ed.error = None;
-                                ed.original = ed.input.read(cx).value().to_string();
-                            }
                             self.emit_toast(
                                 ToastKind::Success,
-                                "文件已保存",
-                                "已写回远端文件。",
+                                "外部编辑已同步",
+                                format!("已写回远端 {path}。"),
                                 cx,
                             );
-                            if close_after {
-                                self.editor = None;
-                                self.reload_side(PaneSide::Remote);
-                            }
+                            self.reload_side(PaneSide::Remote);
                         }
                         Err(err) => {
-                            if let Some(ed) = self.editor.as_mut() {
-                                ed.saving = false;
-                                ed.save_request_id = None;
-                                ed.error = Some(err.clone());
-                            }
-                            self.emit_toast(ToastKind::Error, "保存失败", err, cx);
+                            self.emit_toast(ToastKind::Error, "同步失败", err, cx);
                         }
                     }
+                }
+            }
+            SftpWorkerEvent::ExternalFileEdited {
+                remote_path,
+                content,
+            } => {
+                if self.demo || !self.real_connected {
+                    self.emit_toast(
+                        ToastKind::Warning,
+                        "SFTP 未连接",
+                        "外部编辑的修改无法写回，请重新连接后重试。",
+                        cx,
+                    );
+                } else {
+                    let request_id = next_editor_request_id();
+                    self.external_saves.insert(request_id);
+                    self.send_worker(SftpWorkerCommand::WriteTextFile {
+                        request_id,
+                        path: remote_path.clone(),
+                        content,
+                        backup: self.backup_enabled,
+                        local_dir: PathBuf::from(&self.local.cwd),
+                    });
+                    self.emit_toast(
+                        ToastKind::Info,
+                        "检测到外部编辑",
+                        format!("正在把修改写回远端 {remote_path}。"),
+                        cx,
+                    );
                 }
             }
         }
@@ -2270,33 +2306,80 @@ impl SftpView {
 
     // ------------------------------------------------------------ 内置文本编辑器
 
-    fn editor_dirty(&self, cx: &App) -> bool {
-        match &self.editor {
-            Some(ed) => !ed.loading && ed.input.read(cx).value().as_ref() != ed.original.as_str(),
-            None => false,
-        }
-    }
+    // ------------------------------------------------------------ 内置文本编辑器（独立窗口）
 
-    fn make_code_editor(
-        &self,
-        name: &str,
-        content: &str,
-        window: &mut Window,
+    /// 把已创建的编辑器实体挂到独立 OS 窗口中，并订阅其事件。
+    fn mount_editor_window(
+        &mut self,
+        view: Entity<EditorWindowView>,
+        title: &str,
         cx: &mut Context<Self>,
-    ) -> Entity<CodeEditorState> {
-        let language = text_language_for(name).unwrap_or("plaintext");
-        cx.new(|cx| {
-            CodeEditorState::new(window, cx)
-                .language(language)
-                .default_value(content.to_string())
+    ) {
+        let sub = cx.subscribe(
+            &view,
+            |this, entity, event: &EditorWindowEvent, cx| match event {
+                EditorWindowEvent::Saved => {
+                    let local = entity.read(cx).is_local();
+                    this.reload_side(if local {
+                        PaneSide::Local
+                    } else {
+                        PaneSide::Remote
+                    });
+                }
+                EditorWindowEvent::SaveRequested(request_id) => {
+                    this.editor_saves.insert(*request_id, entity.clone());
+                }
+                EditorWindowEvent::Closed => {
+                    this.on_editor_window_closed(entity.clone(), cx);
+                }
+            },
+        );
+        self.editor_subs.push(sub);
+
+        let bounds = Bounds::centered(None, size(px(940.), px(640.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("{title} - Lilac 编辑器").into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            window_min_size: Some(size(px(640.), px(420.))),
+            app_id: Some("lilac-editor".into()),
+            ..Default::default()
+        };
+        let entity_id = view.entity_id();
+        let view_for_window = view.clone();
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            let _ = window;
+            let _ = cx;
+            view_for_window
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok((handle, _)) => {
+                let _ = this.update(cx, |view, _cx| {
+                    view.editor_handles.insert(entity_id, handle);
+                });
+            }
+            Err(err) => tracing::error!("打开编辑器窗口失败: {err:#}"),
         })
+        .detach();
     }
 
-    fn focus_code_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ed) = &self.editor {
-            let handle = ed.input.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
+    fn on_editor_window_closed(
+        &mut self,
+        entity: Entity<EditorWindowView>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = entity.entity_id();
+        self.editor_loads.retain(|_, v| v.entity_id() != id);
+        self.editor_saves.retain(|_, v| v.entity_id() != id);
+        if let Some(handle) = self.editor_handles.remove(&id) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
+        self.reload_side(PaneSide::Local);
+        self.reload_side(PaneSide::Remote);
+        cx.notify();
     }
 
     fn open_editor_for_row(
@@ -2340,23 +2423,10 @@ impl SftpView {
                         return;
                     }
                 };
-                let input = self.make_code_editor(&row.name, &content, window, cx);
-                self.editor = Some(TextEditorState {
-                    source: EditorSource::Local(path.clone()),
-                    name: row.name.clone(),
-                    path_label: path.to_string_lossy().into_owned(),
-                    original: content,
-                    input,
-                    loading: false,
-                    saving: false,
-                    save_request_id: None,
-                    close_after_save: false,
-                    error: None,
-                    confirm_close: false,
-                    pending_content: None,
+                let view = cx.new(|cx| {
+                    EditorWindowView::new_local(path, row.name.clone(), content, window, cx)
                 });
-                self.focus_code_editor(window, cx);
-                cx.notify();
+                self.mount_editor_window(view, &row.name, cx);
             }
             PaneSide::Remote => {
                 if self.demo {
@@ -2378,374 +2448,149 @@ impl SftpView {
                     return;
                 }
                 let path = remote_join(&self.remote.cwd, &row.name);
-                self.editor_request_seq += 1;
-                let request_id = self.editor_request_seq;
-                let input = self.make_code_editor(&row.name, "", window, cx);
-                self.editor = Some(TextEditorState {
-                    source: EditorSource::Remote(path.clone()),
-                    name: row.name.clone(),
-                    path_label: path.clone(),
-                    original: String::new(),
-                    input,
-                    loading: true,
-                    saving: false,
-                    save_request_id: None,
-                    close_after_save: false,
-                    error: None,
-                    confirm_close: false,
-                    pending_content: None,
+                let request_id = next_editor_request_id();
+                let view = cx.new(|cx| {
+                    EditorWindowView::new_remote(
+                        path.clone(),
+                        row.name.clone(),
+                        self.worker_tx.clone(),
+                        self.backup_enabled,
+                        PathBuf::from(&self.local.cwd),
+                        window,
+                        cx,
+                    )
                 });
+                self.editor_loads.insert(request_id, view.clone());
                 self.send_worker(SftpWorkerCommand::ReadTextFile { request_id, path });
-                self.focus_code_editor(window, cx);
-                cx.notify();
+                self.mount_editor_window(view, &row.name, cx);
             }
         }
     }
 
-    fn save_editor(&mut self, close_after: bool, cx: &mut Context<Self>) {
-        let Some(ed) = &mut self.editor else { return };
-        if ed.loading || ed.saving {
-            return;
-        }
-        ed.error = None;
-        ed.confirm_close = false;
-        let content = ed.input.read(cx).value().to_string();
-        if content == ed.original {
-            self.emit_toast(
-                ToastKind::Info,
-                "无更改",
-                "文件内容没有变化，无需保存。",
-                cx,
-            );
-            return;
-        }
-        match ed.source.clone() {
-            EditorSource::Local(path) => match std::fs::write(&path, content.as_bytes()) {
-                Ok(()) => {
-                    if let Some(ed) = self.editor.as_mut() {
-                        ed.original = content;
+    /// 右键「用外部编辑器打开」：本地直接打开；远端先读取到临时文件再打开，
+    /// 并监听临时文件变化自动写回。
+    fn open_external_for_row(
+        &mut self,
+        side: PaneSide,
+        row: &FileRow,
+        opener: ExternalOpener,
+        cx: &mut Context<Self>,
+    ) {
+        match side {
+            PaneSide::Local => {
+                let path = Path::new(&self.local.cwd).join(&row.name);
+                match open_file_with(&path, opener) {
+                    Ok(()) => {
+                        self.emit_toast(
+                            ToastKind::Success,
+                            "已在外部编辑器打开",
+                            path.display().to_string(),
+                            cx,
+                        );
                     }
+                    Err(e) => self.emit_toast(ToastKind::Error, "打开失败", e, cx),
+                }
+            }
+            PaneSide::Remote => {
+                if self.demo {
                     self.emit_toast(
-                        ToastKind::Success,
-                        "文件已保存",
-                        path.display().to_string(),
+                        ToastKind::Info,
+                        "演示会话",
+                        "演示远端没有真实文件内容，请连接真实主机后使用编辑器。",
                         cx,
                     );
-                    if close_after {
-                        self.editor = None;
-                        self.reload_side(PaneSide::Local);
-                    }
+                    return;
                 }
-                Err(e) => {
+                if !self.real_connected {
+                    self.emit_toast(
+                        ToastKind::Warning,
+                        "SFTP 未连接",
+                        "请先连接远端主机，再打开文件编辑。",
+                        cx,
+                    );
+                    return;
+                }
+                if row.size > MAX_TEXT_FILE_BYTES as u64 {
                     self.emit_toast(
                         ToastKind::Error,
-                        "保存失败",
-                        format!("写入本地文件失败：{e}"),
+                        "文件过大",
+                        format!(
+                            "外部编辑仅支持 {} 以内的文本文件。",
+                            format_size(MAX_TEXT_FILE_BYTES as u64)
+                        ),
                         cx,
                     );
+                    return;
                 }
-            },
-            EditorSource::Remote(path) => {
-                self.editor_request_seq += 1;
-                let request_id = self.editor_request_seq;
-                if let Some(ed) = self.editor.as_mut() {
-                    ed.saving = true;
-                    ed.save_request_id = Some(request_id);
-                    ed.close_after_save = close_after;
-                }
-                self.send_worker(SftpWorkerCommand::WriteTextFile {
+                let path = remote_join(&self.remote.cwd, &row.name);
+                let request_id = next_editor_request_id();
+                self.external_pending.insert(
                     request_id,
-                    path,
-                    content: content.into_bytes(),
-                    backup: self.backup_enabled,
-                    local_dir: PathBuf::from(&self.local.cwd),
-                });
+                    ExternalOpen {
+                        remote_path: path.clone(),
+                        name: row.name.clone(),
+                        opener,
+                    },
+                );
+                self.send_worker(SftpWorkerCommand::ReadTextFile { request_id, path });
             }
         }
-        cx.notify();
     }
 
-    fn request_close_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(ed) = &self.editor else { return };
-        if ed.loading {
-            // 读取未完成：直接放弃加载中的编辑页。
-            self.editor = None;
-            cx.notify();
+    fn handle_external_loaded(
+        &mut self,
+        ext: ExternalOpen,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let content = match result {
+            Ok(c) => c,
+            Err(e) => {
+                self.emit_toast(ToastKind::Error, "打开失败", e, cx);
+                return;
+            }
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("lilac-ext-edit-{suffix}"));
+        let temp_path = dir.join(&ext.name);
+        if std::fs::create_dir_all(&dir).is_err()
+            || std::fs::write(&temp_path, content.as_bytes()).is_err()
+        {
+            self.emit_toast(ToastKind::Error, "打开失败", "写入临时文件失败。", cx);
             return;
         }
-        if self.editor_dirty(cx) {
-            if let Some(ed) = self.editor.as_mut() {
-                ed.confirm_close = true;
-            }
-            cx.notify();
-        } else {
-            let side = match &self.editor.as_ref().unwrap().source {
-                EditorSource::Local(_) => PaneSide::Local,
-                EditorSource::Remote(_) => PaneSide::Remote,
-            };
-            self.editor = None;
-            self.reload_side(side);
-            cx.notify();
-        }
-    }
-
-    fn close_editor_without_saving(&mut self, cx: &mut Context<Self>) {
-        let side = match self.editor.as_ref().map(|ed| &ed.source) {
-            Some(EditorSource::Local(_)) => PaneSide::Local,
-            _ => PaneSide::Remote,
-        };
-        self.editor = None;
-        self.reload_side(side);
-        cx.notify();
-    }
-
-    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        // 远端内容到达后在此注入编辑器（此时持有 Window）。
-        if let Some(ed) = self.editor.as_mut()
-            && let Some(content) = ed.pending_content.take()
-        {
-            let input = ed.input.clone();
-            input.update(cx, |state, cx| state.set_value(content, window, cx));
-            let handle = input.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
-        }
-        let Some(ed) = &self.editor else {
-            return div().into_any_element();
-        };
-        let source_label = match &ed.source {
-            EditorSource::Local(_) => "本地文件",
-            EditorSource::Remote(_) => "远程文件",
-        };
-        let current = ed.input.read(cx).value().to_string();
-        let dirty = !ed.loading && current != ed.original;
-        let line_count = current.matches('\n').count() + usize::from(!current.is_empty());
-        let byte_count = current.len();
-        let error = ed.error.clone();
-        let loading = ed.loading;
-        let saving = ed.saving;
-        let confirm_close = ed.confirm_close;
-        let name = ed.name.clone();
-        let path_label = ed.path_label.clone();
-        let input = ed.input.clone();
-
-        let mut header = div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .px(px(12.))
-            .h(px(46.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .child(
-                Button::new("editor-back")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .label("返回文件列表")
-                    .on_click(cx.listener(|this, _, _, cx| this.request_close_editor(cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(28.))
-                    .rounded(px(8.))
-                    .bg(theme.accent)
-                    .child(icon(IconName::FileText, 15., theme.accent_foreground)),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap(px(1.))
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .items_center()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(name.clone()),
-                            )
-                            .when(dirty, |s| {
-                                s.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.))
-                                        .text_color(theme.warning)
-                                        .child("● 未保存"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(path_label.clone()),
-                    ),
-            )
-            .child(
-                Button::new("editor-save")
-                    .xsmall()
-                    .primary()
-                    .icon(IconName::Check)
-                    .label(if saving {
-                        "保存中…"
-                    } else {
-                        "保存 (Ctrl+S)"
-                    })
-                    .disabled(loading || saving)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_editor(false, cx))),
+        // 先启动监听再打开编辑器：打开失败（如缺少 xdg-open）时用户仍可
+        // 手动用其它编辑器打开该临时文件，修改同样会自动写回。
+        if let Some(ev_tx) = self.event_tx.clone() {
+            watch_external_file(
+                temp_path.clone(),
+                ext.remote_path.clone(),
+                content.into_bytes(),
+                ev_tx,
             );
-        let _ = &mut header;
-
-        let body = div()
-            .v_flex()
-            .flex_1()
-            .min_h_0()
-            .bg(theme.popover)
-            .when_some(error, |s, err| {
-                s.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .mx(px(12.))
-                        .mt(px(10.))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(theme.danger.opacity(0.1))
-                        .text_color(theme.danger)
-                        .text_size(px(12.))
-                        .child(icon(IconName::CircleAlert, 14., theme.danger))
-                        .child(err),
-                )
-            })
-            .when(confirm_close, |s| {
-                s.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .mx(px(12.))
-                        .mt(px(10.))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(theme.warning.opacity(0.14))
-                        .text_color(theme.foreground)
-                        .text_size(px(12.))
-                        .child(icon(IconName::TriangleAlert, 14., theme.warning))
-                        .child(div().flex_1().child("文件有未保存的修改，确定要关闭吗？"))
-                        .child(
-                            Button::new("editor-close-save")
-                                .xsmall()
-                                .primary()
-                                .label("保存并关闭")
-                                .on_click(cx.listener(|this, _, _, cx| this.save_editor(true, cx))),
-                        )
-                        .child(
-                            Button::new("editor-close-discard")
-                                .xsmall()
-                                .outline()
-                                .label("不保存并关闭")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_editor_without_saving(cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("editor-close-cancel")
-                                .xsmall()
-                                .ghost()
-                                .label("继续编辑")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ed) = this.editor.as_mut() {
-                                        ed.confirm_close = false;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .m(px(12.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .overflow_hidden()
-                    .child(Editor::new(&input).h_full()),
-            )
-            .when(loading, |s| {
-                s.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .mx(px(12.))
-                        .mb(px(10.))
-                        .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(icon(IconName::LoaderCircle, 14., theme.primary))
-                        .child("正在读取远端文件…"),
-                )
-            });
-
-        let footer = div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .h(px(26.))
-            .px(px(12.))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_size(px(11.))
-            .text_color(theme.muted_foreground)
-            .child(if dirty {
-                "● 未保存".to_string()
-            } else {
-                "已保存".to_string()
-            })
-            .child("·")
-            .child(format!("{line_count} 行"))
-            .child("·")
-            .child(format_size(byte_count as u64))
-            .child("·")
-            .child("UTF-8")
-            .child("·")
-            .child(source_label);
-
-        div()
-            .v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .bg(theme.background)
-            .child(header)
-            .child(body)
-            .child(footer)
-            .into_any_element()
+        }
+        match open_file_with(&temp_path, ext.opener) {
+            Ok(()) => {
+                self.emit_toast(
+                    ToastKind::Success,
+                    "已在外部编辑器打开",
+                    format!(
+                        "{}（修改保存后将自动写回远端 {})",
+                        temp_path.display(),
+                        ext.remote_path
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.emit_toast(
+                    ToastKind::Error,
+                    "打开编辑器失败",
+                    format!("{e} 临时文件已就绪并开始监听：{}", temp_path.display()),
+                    cx,
+                );
+            }
+        }
     }
 
     // ------------------------------------------------------------ 新建 / 重命名 / 删除
@@ -3309,18 +3154,6 @@ impl SftpView {
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.to_lowercase();
         let mods = ev.keystroke.modifiers;
-        // 编辑器打开时：Ctrl+S 保存、Esc 关闭确认，其余按键交给编辑器本身。
-        if self.editor.is_some() {
-            let mods = ev.keystroke.modifiers;
-            if (mods.control || mods.platform) && !mods.alt && key == "s" {
-                cx.stop_propagation();
-                self.save_editor(false, cx);
-            } else if key == "escape" && !mods.control && !mods.alt && !mods.platform {
-                cx.stop_propagation();
-                self.request_close_editor(cx);
-            }
-            return;
-        }
         let local_focused = {
             let fh = self.local.path_input.read(cx).focus_handle(cx);
             window.focused(cx).as_ref() == Some(&fh)
@@ -4638,31 +4471,84 @@ impl SftpView {
                     );
                 }
             }
-            if rows.len() == 1 && !rows[0].1.is_dir && is_editable_text_file(&rows[0].1.name) {
-                card = card.child(
-                    sftp_context_item(
-                        "sftp-ctx-edit",
-                        "打开编辑",
-                        IconName::FileText,
-                        false,
-                        None,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.context_menu = None;
-                        let row = match side {
-                            PaneSide::Local => {
-                                this.local.single_selection().map(|(_, r)| r.clone())
+            if rows.len() == 1 && !rows[0].1.is_dir {
+                let is_text = is_editable_text_file(&rows[0].1.name);
+                // 远端外部打开基于文本读取：仅文本且不超过上限时提供。
+                let remote_external_ok = side == PaneSide::Local
+                    || (is_text && rows[0].1.size <= MAX_TEXT_FILE_BYTES as u64);
+                if is_text {
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-edit",
+                            "打开编辑（新窗口）",
+                            IconName::FileText,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.context_menu = None;
+                                if let Some(row) = context_selected_row(this, side) {
+                                    this.open_editor_for_row(side, &row, window, cx);
+                                }
+                            },
+                        )),
+                    );
+                }
+                if remote_external_ok {
+                    let system_label = if side == PaneSide::Remote {
+                        "下载并用系统编辑器打开"
+                    } else {
+                        "用系统编辑器打开"
+                    };
+                    card = card.child(
+                        sftp_context_item(
+                            "sftp-ctx-edit-system",
+                            system_label,
+                            IconName::FileCode,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            if let Some(row) = context_selected_row(this, side) {
+                                this.open_external_for_row(side, &row, ExternalOpener::System, cx);
                             }
-                            PaneSide::Remote => {
-                                this.remote.single_selection().map(|(_, r)| r.clone())
-                            }
+                        })),
+                    );
+                    if find_in_path("code").is_some() {
+                        let vscode_label = if side == PaneSide::Remote {
+                            "下载并用 VS Code 打开"
+                        } else {
+                            "用 VS Code 打开"
                         };
-                        if let Some(row) = row {
-                            this.open_editor_for_row(side, &row, window, cx);
-                        }
-                    })),
-                );
+                        card = card.child(
+                            sftp_context_item(
+                                "sftp-ctx-edit-vscode",
+                                vscode_label,
+                                IconName::Code,
+                                false,
+                                None,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    if let Some(row) = context_selected_row(this, side) {
+                                        this.open_external_for_row(
+                                            side,
+                                            &row,
+                                            ExternalOpener::VsCode,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
+                        );
+                    }
+                }
             }
             card = card.child(div().h(px(1.)).bg(theme.border).my(px(3.)));
             for (id, label, algorithm) in [
@@ -5942,26 +5828,17 @@ impl Render for SftpView {
                 )
             });
 
-        let panes = if self.editor.is_some() {
-            self.render_editor(window, cx)
-        } else {
-            div()
-                .h_flex()
-                .items_stretch()
-                .flex_1()
-                .min_h_0()
-                .gap(px(0.))
-                .child(local_pane)
-                .child(mid)
-                .child(remote_pane)
-                .into_any_element()
-        };
+        let panes = div()
+            .h_flex()
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .gap(px(0.))
+            .child(local_pane)
+            .child(mid)
+            .child(remote_pane);
 
-        let queue = if self.editor.is_some() {
-            div().into_any_element()
-        } else {
-            self.render_queue(cx)
-        };
+        let queue = self.render_queue(cx);
         let context_menu = self.render_context_menu(cx);
         let dialog = self.render_dialog(cx);
         let root_bounds = self.root_bounds.clone();

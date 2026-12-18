@@ -183,6 +183,11 @@ pub enum SftpWorkerEvent {
         path: String,
         result: Result<(), String>,
     },
+    /// 本地临时文件被外部编辑器修改（由 SftpView 的监听线程投递），需写回远端。
+    ExternalFileEdited {
+        remote_path: String,
+        content: Vec<u8>,
+    },
 }
 
 fn system_time_to_ms(time: SystemTime) -> i64 {
