@@ -13,6 +13,7 @@ use crate::dialogs::*;
 use crate::dialogs_extra::*;
 use crate::models::*;
 use crate::session::{SessionState, SessionTab, SftpSession, TerminalSession};
+use crate::sftp_backend::SftpWorkerCommand;
 use crate::sftp_view::{SftpPaneSession, SftpSessionInfo, SftpView, SftpViewEvent};
 use crate::ssh_backend::{self, PrepError, UiEvent};
 use crate::strings::{sidebar, toasts, unlock as unlock_strings, welcome};
@@ -24,6 +25,7 @@ use crate::toast::{Toast, ToastKind};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
+use lilac_sftp::{FileState, TransferId, TransferView};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -146,6 +148,15 @@ pub struct LilacApp {
     pub settings_proxy_port: Entity<InputState>,
     pub settings_proxy_username: Entity<InputState>,
     pub settings_proxy_password: Entity<InputState>,
+
+    // 全局传输中心：所有 SFTP 会话的传输镜像（标签关闭后仍可在此管理）。
+    pub transfer_sessions: Vec<GlobalTransferSession>,
+    pub transfer_cmd_txs: HashMap<u64, UnboundedSender<SftpWorkerCommand>>,
+    /// 校验事件先于条目生成时的待定结果：(会话, 批次, 文件) -> 状态。
+    pending_global_verify: HashMap<(u64, TransferId, u64), VerifyState>,
+    pub transfer_center_open: bool,
+    pub transfer_rate_bps: Option<u64>,
+    pub transfers_paused: bool,
 
     // 同步记录（传输备份）独立窗口
     pub sync_records_view: Option<Entity<SyncRecordsView>>,
@@ -311,6 +322,12 @@ impl LilacApp {
             settings_proxy_port,
             settings_proxy_username,
             settings_proxy_password,
+            transfer_sessions: Vec::new(),
+            transfer_cmd_txs: HashMap::new(),
+            pending_global_verify: HashMap::new(),
+            transfer_center_open: false,
+            transfer_rate_bps: None,
+            transfers_paused: false,
             sync_records_view: None,
             sync_records_window: None,
             sync_record_count,
@@ -433,6 +450,11 @@ impl LilacApp {
             self.forwards_running.clear();
             self.forwards_failed.clear();
             self.palette_open = false;
+            // 锁定时释放全部 SFTP 工作器通道（工作器随之退出），镜像一并清除。
+            self.transfer_cmd_txs.clear();
+            self.transfer_sessions.clear();
+            self.pending_global_verify.clear();
+            self.transfer_center_open = false;
             cx.notify();
             return;
         }
@@ -1810,11 +1832,273 @@ impl LilacApp {
                 title,
                 message,
             } => self.add_toast(kind, title, message, cx),
-            UiEvent::TransferVerified { .. } => {
-                // 全局传输中心在后续接线；当前仅由 SftpView 队列面板展示校验结果。
+            UiEvent::TransferVerified {
+                session_id,
+                batch,
+                file_key,
+                state,
+            } => {
+                self.apply_transfer_verified(session_id, batch, file_key, state, cx);
+            }
+            UiEvent::TransfersUpdated {
+                session_id,
+                label,
+                verify_enabled,
+                snapshot,
+            } => {
+                self.apply_transfers_updated(session_id, label, verify_enabled, snapshot, cx);
+            }
+            UiEvent::SftpSessionEnded { session_id } => {
+                self.transfer_cmd_txs.remove(&session_id);
+                if let Some(session) = self
+                    .transfer_sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == session_id)
+                {
+                    session.ended = true;
+                }
                 cx.notify();
             }
         }
+    }
+
+    // ------------------------------------------------------------ 全局传输中心
+
+    /// 合并一份工作器传输快照进全局镜像；标签已关闭的会话在文件完成时弹通知
+    /// （标签打开时由 SftpView 队列自己的完成提示负责，避免重复）。
+    fn apply_transfers_updated(
+        &mut self,
+        session_id: u64,
+        label: String,
+        verify_enabled: bool,
+        snapshot: Vec<TransferView>,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = match self
+            .transfer_sessions
+            .iter()
+            .position(|s| s.session_id == session_id)
+        {
+            Some(i) => i,
+            None => {
+                // 初始空快照不建条目（面板只展示有文件行的会话）。
+                if snapshot.iter().all(|v| v.files.is_empty()) {
+                    return;
+                }
+                self.transfer_sessions.push(GlobalTransferSession {
+                    session_id,
+                    label: label.clone(),
+                    detached: false,
+                    ended: false,
+                    files: Vec::new(),
+                });
+                self.transfer_sessions.len() - 1
+            }
+        };
+        let prev_files = self.transfer_sessions[idx].files.clone();
+        let detached = self.transfer_sessions[idx].detached;
+        let session_label = self.transfer_sessions[idx].label.clone();
+        let mut merged = merge_global_files(&prev_files, &snapshot, verify_enabled);
+        // 校验事件可能先于条目生成到达：待定结果在此落位（与 SftpView 同款竞态兜底）。
+        let pending_keys: Vec<(u64, TransferId, u64)> = self
+            .pending_global_verify
+            .keys()
+            .filter(|(sid, _, _)| *sid == session_id)
+            .copied()
+            .collect();
+        for key in pending_keys {
+            if let Some(state) = self.pending_global_verify.remove(&key)
+                && let Some(file) = merged
+                    .iter_mut()
+                    .find(|f| f.batch == key.1 && f.file_key == key.2)
+            {
+                file.verify = state;
+            }
+        }
+        if detached {
+            for file in &merged {
+                let was_running = prev_files
+                    .iter()
+                    .find(|p| p.batch == file.batch && p.file_key == file.file_key)
+                    .map(|p| p.is_running())
+                    .unwrap_or(false);
+                if was_running && file.is_finished() {
+                    match file.state {
+                        FileState::Completed => self.add_toast(
+                            ToastKind::Success,
+                            format!("传输完成 · {}", file.name),
+                            format!(
+                                "{}「{}」已完成（{}）。",
+                                if file.upload {
+                                    "上传到"
+                                } else {
+                                    "下载自"
+                                },
+                                session_label,
+                                format_size(file.total)
+                            ),
+                            cx,
+                        ),
+                        FileState::Failed => self.add_toast(
+                            ToastKind::Error,
+                            format!("传输失败 · {}", file.name),
+                            file.error.clone().unwrap_or_else(|| "传输失败".into()),
+                            cx,
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.transfer_sessions[idx].label = label;
+        self.transfer_sessions[idx].files = merged;
+        self.maybe_release_detached(session_id);
+        cx.notify();
+    }
+
+    /// 单文件校验结果落位；条目未生成时存待定表。标签已关闭的会话额外弹通知。
+    fn apply_transfer_verified(
+        &mut self,
+        session_id: u64,
+        batch: TransferId,
+        file_key: u64,
+        state: VerifyState,
+        cx: &mut Context<Self>,
+    ) {
+        let mut matched = false;
+        let mut notice: Option<(ToastKind, String, String)> = None;
+        if let Some(session) = self
+            .transfer_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            if let Some(file) = session
+                .files
+                .iter_mut()
+                .find(|f| f.batch == batch && f.file_key == file_key)
+            {
+                matched = true;
+                file.verify = state.clone();
+                if session.detached {
+                    notice = match &state {
+                        VerifyState::Mismatch { local, remote } => Some((
+                            ToastKind::Error,
+                            format!("传输校验不一致 · {}", file.name),
+                            format!("本地摘要 {local} ≠ 远端摘要 {remote}，请重新传输。"),
+                        )),
+                        VerifyState::Unavailable(reason) => Some((
+                            ToastKind::Warning,
+                            format!("无法自动校验 · {}", file.name),
+                            reason.clone(),
+                        )),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        if !matched {
+            self.pending_global_verify
+                .insert((session_id, batch, file_key), state);
+        }
+        if let Some((kind, title, message)) = notice {
+            self.add_toast(kind, title, message, cx);
+        }
+        self.maybe_release_detached(session_id);
+        cx.notify();
+    }
+
+    /// 标签已关闭且本会话全部文件终态（含校验终态）后，释放其命令通道，
+    /// 工作器随之退出并断开（保留镜像记录供查看，直到用户清除）。
+    fn maybe_release_detached(&mut self, session_id: u64) {
+        let ready = self
+            .transfer_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .is_some_and(|s| {
+                s.detached
+                    && !s.ended
+                    && !s.files.is_empty()
+                    && s.files
+                        .iter()
+                        .all(|f| f.is_finished() && f.verify.is_terminal())
+            });
+        if ready {
+            self.transfer_cmd_txs.remove(&session_id);
+            if let Some(session) = self
+                .transfer_sessions
+                .iter_mut()
+                .find(|s| s.session_id == session_id)
+            {
+                session.ended = true;
+            }
+        }
+    }
+
+    /// 全部会话在途文件数（标题栏「传输」按钮徽标）。
+    pub fn running_transfer_count(&self) -> usize {
+        self.transfer_sessions
+            .iter()
+            .map(|s| s.running_count())
+            .sum()
+    }
+
+    /// 设置全局聚合限速（下发到所有存活工作器，新会话建立时自动套用）。
+    pub fn set_global_rate_limit(&mut self, bps: Option<u64>, cx: &mut Context<Self>) {
+        self.transfer_rate_bps = bps;
+        for tx in self.transfer_cmd_txs.values() {
+            let _ = tx.send(SftpWorkerCommand::SetRateLimit { bps });
+        }
+        cx.notify();
+    }
+
+    /// 暂停/继续全部会话传输（下发到所有存活工作器，新会话建立时自动套用）。
+    pub fn set_transfers_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.transfers_paused = paused;
+        for tx in self.transfer_cmd_txs.values() {
+            let _ = tx.send(SftpWorkerCommand::SetPaused { paused });
+        }
+        cx.notify();
+    }
+
+    /// 取消全局中心中某个批次（会话可在标签关闭后继续存在）。
+    pub fn cancel_global_batch(
+        &mut self,
+        session_id: u64,
+        batch: TransferId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tx) = self.transfer_cmd_txs.get(&session_id) {
+            let _ = tx.send(SftpWorkerCommand::CancelBatch { id: batch });
+        }
+        cx.notify();
+    }
+
+    /// 清除某会话已完成的镜像行（工作器侧同步清理已完成批次）。
+    pub fn clear_global_finished(&mut self, session_id: u64, cx: &mut Context<Self>) {
+        if let Some(tx) = self.transfer_cmd_txs.get(&session_id) {
+            let _ = tx.send(SftpWorkerCommand::ClearFinished);
+        }
+        if let Some(session) = self
+            .transfer_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            session.files.retain(|f| f.is_running());
+        }
+        cx.notify();
+    }
+
+    /// 关闭某个全局会话：释放通道（工作器退出并断开），镜像行保留并标记已结束。
+    pub fn close_global_session(&mut self, session_id: u64, cx: &mut Context<Self>) {
+        self.transfer_cmd_txs.remove(&session_id);
+        if let Some(session) = self
+            .transfer_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            session.ended = true;
+        }
+        cx.notify();
     }
 
     // ------------------------------------------------------------ 终端标签操作
@@ -2178,9 +2462,22 @@ impl LilacApp {
             }
             None => cx.new(|cx| SftpView::new(info, window, cx)),
         };
-        view.update(cx, |view, cx| {
-            view.set_bookmarks(self.bookmarks.clone(), cx)
+        let (session_id, cmd_tx) = view.update(cx, |view, cx| {
+            view.set_bookmarks(self.bookmarks.clone(), cx);
+            (view.worker_session_id(), view.worker_tx_clone())
         });
+        if session_id != 0
+            && let Some(tx) = cmd_tx.clone()
+        {
+            // 全局限速/暂停对新会话自动生效；登记通道供全局中心后续下发命令。
+            let _ = tx.send(SftpWorkerCommand::SetRateLimit {
+                bps: self.transfer_rate_bps,
+            });
+            let _ = tx.send(SftpWorkerCommand::SetPaused {
+                paused: self.transfers_paused,
+            });
+            self.transfer_cmd_txs.insert(session_id, tx);
+        }
         let sub = cx.subscribe(
             &view,
             |this, entity, event: &SftpViewEvent, cx| match event {
@@ -2301,9 +2598,22 @@ impl LilacApp {
 
     /// 挂载一个已创建的 SFTP 视图为新标签（连接型与恢复占位共用）。
     fn mount_sftp_view(&mut self, view: Entity<SftpView>, cx: &mut Context<Self>) {
-        view.update(cx, |view, cx| {
-            view.set_bookmarks(self.bookmarks.clone(), cx)
+        let (session_id, cmd_tx) = view.update(cx, |view, cx| {
+            view.set_bookmarks(self.bookmarks.clone(), cx);
+            (view.worker_session_id(), view.worker_tx_clone())
         });
+        if session_id != 0
+            && let Some(tx) = cmd_tx.clone()
+        {
+            // 全局限速/暂停对新会话自动生效；登记通道供全局中心后续下发命令。
+            let _ = tx.send(SftpWorkerCommand::SetRateLimit {
+                bps: self.transfer_rate_bps,
+            });
+            let _ = tx.send(SftpWorkerCommand::SetPaused {
+                paused: self.transfers_paused,
+            });
+            self.transfer_cmd_txs.insert(session_id, tx);
+        }
         let sub = cx.subscribe(
             &view,
             |this, entity, event: &SftpViewEvent, cx| match event {
@@ -2560,8 +2870,48 @@ impl LilacApp {
             return;
         }
         let removed = self.tabs.remove(index);
-        if let TabKind::Terminal(term_id) = removed.kind {
-            self.terminals.retain(|t| t.id != term_id);
+        match &removed.kind {
+            TabKind::Terminal(term_id) => {
+                let term_id = term_id.clone();
+                self.terminals.retain(|t| t.id != term_id);
+            }
+            TabKind::Sftp(entity) => {
+                // 有在途传输时把工作器移交全局传输中心保活；否则释放通道克隆，
+                // 视图销毁后工作器通道关闭、会话随之清理。
+                let session_id = entity.update(cx, |view, _cx| view.worker_session_id());
+                let detached = entity.update(cx, |view, _cx| view.detach_for_global_center());
+                match detached {
+                    Some((detached_id, label)) => {
+                        if let Some(session) = self
+                            .transfer_sessions
+                            .iter_mut()
+                            .find(|s| s.session_id == detached_id)
+                        {
+                            session.detached = true;
+                        } else {
+                            self.transfer_sessions.push(GlobalTransferSession {
+                                session_id: detached_id,
+                                label,
+                                detached: true,
+                                ended: false,
+                                files: Vec::new(),
+                            });
+                        }
+                        self.add_toast(
+                            ToastKind::Info,
+                            "标签已关闭，传输继续",
+                            "在途传输已移交全局传输中心，可在右上角「传输」中查看、暂停、限速或取消。",
+                            cx,
+                        );
+                    }
+                    None => {
+                        if session_id != 0 {
+                            self.transfer_cmd_txs.remove(&session_id);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         if self.tabs.is_empty() {
             let id = self.alloc_tab_id();
@@ -3399,6 +3749,12 @@ impl LilacApp {
 
         // 4. 取消浮层 / 内部对话框
         if key == "escape" && !modifiers.control && !modifiers.platform && !modifiers.alt {
+            if self.transfer_center_open {
+                self.transfer_center_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if self.tab_menu_open {
                 self.tab_menu_open = false;
                 cx.stop_propagation();

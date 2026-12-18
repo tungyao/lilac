@@ -41,6 +41,7 @@ pub use client::{
     EntryKind, FileMeta, ServerCapabilities, ServerLimits, SftpClient, SftpConfig, SftpEntry,
 };
 pub use error::SftpError;
+pub use speed::RateLimiter;
 pub use transfer::{
     BatchResult, ConflictDecision, ConflictInfo, ConflictPolicy, ConflictResolver, FileId,
     FileState, FileTransferView, TransferDestination, TransferDirection, TransferEvent,

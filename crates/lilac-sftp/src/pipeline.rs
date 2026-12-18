@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::SftpError;
 use crate::journal::JournalWriter;
+use crate::speed::RateLimiter;
 
 /// Internal error from a single transfer attempt.
 #[derive(Debug)]
@@ -47,6 +48,7 @@ pub(crate) async fn pump_upload(
     start_offset: u64,
     chunk_size: usize,
     max_in_flight: usize,
+    limiter: Option<&RateLimiter>,
     cancel: &CancellationToken,
     mut journal: Option<&mut JournalWriter>,
     mut on_progress: impl FnMut(u64),
@@ -75,6 +77,12 @@ pub(crate) async fn pump_upload(
                 return Err(PumpError::Cancelled);
             }
             let want = (total_size - next_offset).min(chunk_size) as usize;
+            if let Some(limiter) = limiter {
+                limiter
+                    .acquire(want as u64, cancel)
+                    .await
+                    .map_err(|_| PumpError::Cancelled)?;
+            }
             let mut buf = vec![0u8; want];
             let mut filled = 0usize;
             while filled < want {
@@ -152,6 +160,7 @@ pub(crate) async fn pump_download(
     start_offset: u64,
     chunk_size: usize,
     max_in_flight: usize,
+    limiter: Option<&RateLimiter>,
     cancel: &CancellationToken,
     mut journal: Option<&mut JournalWriter>,
     mut on_progress: impl FnMut(u64),
@@ -185,6 +194,12 @@ pub(crate) async fn pump_download(
             };
             if cancel.is_cancelled() {
                 return Err(PumpError::Cancelled);
+            }
+            if let Some(limiter) = limiter {
+                limiter
+                    .acquire(len as u64, cancel)
+                    .await
+                    .map_err(|_| PumpError::Cancelled)?;
             }
             let h = handle.clone();
             let session_ref = session;

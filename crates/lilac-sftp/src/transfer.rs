@@ -26,7 +26,7 @@ use crate::journal::{
     mtime_parts,
 };
 use crate::pipeline::{PumpError, pump_download, pump_upload};
-use crate::speed::{SpeedMeter, eta_secs};
+use crate::speed::{RateLimiter, SpeedMeter, eta_secs};
 
 /// Direction of a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -589,6 +589,8 @@ struct ManagerInner {
     events: broadcast::Sender<TransferEvent>,
     state: Mutex<QueueState>,
     next_file_id: AtomicU64,
+    /// Shared token-bucket limiter + pause gate for every pump in this manager.
+    limiter: Arc<RateLimiter>,
 }
 
 impl ManagerInner {
@@ -632,6 +634,7 @@ impl TransferManager {
                     worker_running: false,
                 }),
                 next_file_id: AtomicU64::new(1),
+                limiter: Arc::new(RateLimiter::new()),
             }),
         }
     }
@@ -718,6 +721,28 @@ impl TransferManager {
         if let Some(batch) = batch {
             batch.cancel.cancel();
         }
+    }
+
+    /// Cap aggregate throughput of every pump in this manager
+    /// (`None` = unlimited). Takes effect for chunks dispatched after the call.
+    pub fn set_rate_limit_bps(&self, bps: Option<u64>) {
+        self.inner.limiter.set_limit_bps(bps);
+    }
+
+    /// Current throughput cap (`None` = unlimited).
+    pub fn rate_limit_bps(&self) -> Option<u64> {
+        self.inner.limiter.limit_bps()
+    }
+
+    /// Pause or resume all transfers in this manager. Paused pumps hold at
+    /// chunk boundaries and resume from the same offsets; no data is lost.
+    pub fn set_paused(&self, paused: bool) {
+        self.inner.limiter.set_paused(paused);
+    }
+
+    /// Whether transfers in this manager are paused.
+    pub fn is_paused(&self) -> bool {
+        self.inner.limiter.is_paused()
     }
 
     /// Cancel every queued and running batch.
@@ -2121,6 +2146,7 @@ async fn attempt_upload_file(
         start_offset,
         client.effective_upload_chunk_size(),
         client.effective_max_in_flight(),
+        Some(&inner.limiter),
         &batch.cancel,
         journal_writer.as_mut(),
         |offset| {
@@ -2620,6 +2646,7 @@ async fn attempt_download_file(
         start_offset,
         client.effective_download_chunk_size(),
         client.effective_max_in_flight(),
+        Some(&inner.limiter),
         &batch.cancel,
         journal_writer.as_mut(),
         |offset| {

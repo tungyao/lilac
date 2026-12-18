@@ -19,6 +19,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use lilac_sftp::FileState;
 use std::collections::BTreeMap;
 
 /// 文本截断（按字符数，避免破坏 CJK/UTF-8 边界）。
@@ -174,6 +175,7 @@ impl LilacApp {
             .children(self.render_toasts(cx))
             .children(dialog_overlay)
             .children(self.render_command_palette(window, cx))
+            .children(self.render_transfer_center(cx))
             .children(unlock_overlay)
     }
 
@@ -386,6 +388,451 @@ impl LilacApp {
         )
     }
 
+    // ------------------------------------------------------------ 全局传输中心
+
+    /// 全局传输中心浮层：汇总所有 SFTP 会话的传输镜像；标签关闭后传输由
+    /// 工作器保活并在此继续管理（暂停/限速/取消/清理）。Esc 或点遮罩关闭。
+    pub fn render_transfer_center(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.transfer_center_open || self.store.is_locked() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let rate_bps = self.transfer_rate_bps;
+        let paused = self.transfers_paused;
+        let sessions: Vec<GlobalTransferSession> = self
+            .transfer_sessions
+            .iter()
+            .filter(|s| !s.files.is_empty())
+            .cloned()
+            .collect();
+        let live_sessions: std::collections::HashSet<u64> =
+            self.transfer_cmd_txs.keys().copied().collect();
+        let total_running: usize = sessions.iter().map(|s| s.running_count()).sum();
+
+        // 限速预设行（不限速 + 三档）。
+        let mut rate_row = div().h_flex().items_center().gap(px(6.)).child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child("限速"),
+        );
+        for (idx, (label, value)) in [
+            ("不限速", None),
+            ("512KB/s", Some(512 * 1024)),
+            ("2MB/s", Some(2 * 1024 * 1024)),
+            ("10MB/s", Some(10 * 1024 * 1024)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let active = rate_bps == *value;
+            rate_row = rate_row.child(
+                div()
+                    .id(format!("transfer-rate-{idx}"))
+                    .h_flex()
+                    .items_center()
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded(px(999.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.primary
+                    } else {
+                        theme.muted.opacity(0.6)
+                    })
+                    .hover(move |s| s.opacity(0.88))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        theme.primary_foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(*label)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_global_rate_limit(*value, cx)),
+                    ),
+            );
+        }
+
+        let mut list = div()
+            .id("transfer-center-list")
+            .v_flex()
+            .max_h(px(384.))
+            .overflow_y_scroll();
+        if sessions.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(20.))
+                    .py(px(36.))
+                    .v_flex()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child("暂无传输任务")
+                    .child(div().text_size(px(11.)).child(
+                        "在 SFTP 标签页发起上传/下载后可在此查看；关闭标签页后传输继续在这里进行。",
+                    )),
+            );
+        }
+        for session in &sessions {
+            let sid = session.session_id;
+            let live = live_sessions.contains(&sid);
+            let running = session.running_count();
+            list = list.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(session.label.clone()),
+                    )
+                    .when(session.detached, |s| {
+                        s.child(pill(
+                            "标签已关闭 · 后台运行",
+                            theme.accent,
+                            theme.accent_foreground,
+                        ))
+                    })
+                    .when(session.ended, |s| {
+                        s.child(pill("已结束", theme.muted, theme.muted_foreground))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .flex_shrink_0()
+                            .child(format!("{running} 进行中 · {} 总计", session.files.len())),
+                    ),
+            );
+            for file in &session.files {
+                let (state_text, state_color) = match file.state {
+                    FileState::Pending | FileState::Running => {
+                        if paused {
+                            ("已暂停".to_string(), theme.warning)
+                        } else {
+                            (format_speed(file.speed_bps), theme.primary)
+                        }
+                    }
+                    FileState::Completed => ("完成".to_string(), theme.success),
+                    FileState::Failed => ("失败".to_string(), theme.danger),
+                    FileState::Skipped => ("已跳过".to_string(), theme.warning),
+                    FileState::Cancelled => ("已取消".to_string(), theme.muted_foreground),
+                };
+                let (verify_color) = match &file.verify {
+                    VerifyState::Ok { .. } => theme.success,
+                    VerifyState::Checking => theme.primary,
+                    VerifyState::Mismatch { .. } => theme.danger,
+                    VerifyState::Unavailable(_) => theme.warning,
+                    _ => theme.muted_foreground,
+                };
+                let percent = (file.progress() * 100.0).round() as u32;
+                let sub_text = if file.is_running() {
+                    format!("→ {} · 剩余 {}", file.target, format_eta(file.eta_secs))
+                } else if file.state == FileState::Failed {
+                    format!(
+                        "→ {} · {}",
+                        file.target,
+                        file.error.clone().unwrap_or_else(|| "传输失败".into())
+                    )
+                } else {
+                    format!("→ {}", file.target)
+                };
+                let can_cancel = file.is_running() && live;
+                let batch = file.batch;
+                list = list.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(14.))
+                        .h(px(40.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .flex_shrink_0()
+                                .bg(if file.upload {
+                                    theme.primary.opacity(0.12)
+                                } else {
+                                    theme.success.opacity(0.12)
+                                })
+                                .child(icon(
+                                    if file.upload {
+                                        IconName::ArrowUp
+                                    } else {
+                                        IconName::ArrowDown
+                                    },
+                                    12.,
+                                    if file.upload {
+                                        theme.primary
+                                    } else {
+                                        theme.success
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .w(px(180.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(format!(
+                                            "{} · {}",
+                                            if file.upload { "上传" } else { "下载" },
+                                            file.name
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme.muted_foreground)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(sub_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(6.))
+                                .rounded(px(999.))
+                                .bg(theme.muted)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(file.progress().clamp(0.0, 1.0)))
+                                        .rounded(px(999.))
+                                        .bg(match file.state {
+                                            FileState::Pending | FileState::Running => {
+                                                theme.primary
+                                            }
+                                            FileState::Completed => theme.success,
+                                            _ => theme.muted_foreground,
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{percent}%")),
+                        )
+                        .child(
+                            div()
+                                .w(px(84.))
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(state_color)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(state_text),
+                        )
+                        .child(
+                            div()
+                                .w(px(58.))
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(verify_color)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                // 已取消/失败/跳过的行不再显示校验徽标。
+                                .child(
+                                    if matches!(
+                                        file.state,
+                                        FileState::Failed
+                                            | FileState::Cancelled
+                                            | FileState::Skipped
+                                    ) {
+                                        ""
+                                    } else {
+                                        file.verify.label()
+                                    },
+                                ),
+                        )
+                        .child(
+                            icon_button(
+                                format!("global-cancel-{sid}-{}", file.file_key),
+                                IconName::X,
+                                13.,
+                                cx,
+                            )
+                            .when(!can_cancel, |s| s.opacity(0.3))
+                            .when(can_cancel, |s| {
+                                s.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_global_batch(sid, batch, cx)
+                                }))
+                            }),
+                        ),
+                );
+            }
+            if session.has_finished() || (session.detached && live) {
+                let mut footer = div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .pb(px(10.))
+                    .pt(px(2.));
+                if session.has_finished() {
+                    footer = footer.child(
+                        Button::new(format!("global-clear-{sid}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Eraser)
+                            .label("清除已完成")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_global_finished(sid, cx)
+                            })),
+                    );
+                }
+                if session.detached && live {
+                    footer = footer.child(
+                        Button::new(format!("global-close-{sid}"))
+                            .xsmall()
+                            .ghost()
+                            .label("关闭后台会话")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_global_session(sid, cx)
+                            })),
+                    );
+                }
+                list = list.child(footer);
+            }
+        }
+
+        let card = div()
+            .id("transfer-center")
+            .v_flex()
+            .w(px(640.))
+            .max_h(px(600.))
+            .bg(theme.popover)
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme.border)
+            .shadow(soft_shadow(theme.is_dark()))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(14.))
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(icon(IconName::ArrowDownUp, 16., theme.accent))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("传输中心"),
+                    )
+                    .when(total_running > 0, |s| {
+                        s.child(pill(
+                            format!("{total_running} 进行中"),
+                            theme.primary,
+                            theme.primary_foreground,
+                        ))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("transfer-pause-all")
+                            .xsmall()
+                            .ghost()
+                            .icon(if paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            })
+                            .label(if paused {
+                                "继续全部"
+                            } else {
+                                "暂停全部"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.transfers_paused;
+                                this.set_transfers_paused(next, cx)
+                            })),
+                    ),
+            )
+            .child(div().px(px(14.)).py(px(8.)).child(rate_row))
+            .child(list)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .px(px(14.))
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child("关闭 SFTP 标签后传输继续在此运行；限速与暂停对全部会话生效。"),
+            );
+
+        Some(
+            div()
+                .id("transfer-center-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_start()
+                .justify_end()
+                .pt(px(54.))
+                .pr(px(14.))
+                .bg(theme.overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.transfer_center_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     // ------------------------------------------------------------ 标题栏
 
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -459,6 +906,48 @@ impl LilacApp {
                 this.open_sync_records_window(window, cx);
             }));
 
+        let running_count = self.running_transfer_count();
+        let center_open = self.transfer_center_open;
+        let transfer_fg = if running_count > 0 || center_open {
+            theme.accent_foreground
+        } else {
+            theme.muted_foreground
+        };
+        let transfer_chip = div()
+            .id("titlebar-transfer-center")
+            .h_flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(9.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(if running_count > 0 || center_open {
+                theme.accent
+            } else {
+                theme.muted.opacity(0.6)
+            })
+            .hover(move |s| s.opacity(0.88))
+            .child(icon(IconName::ArrowDownUp, 15., transfer_fg))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(transfer_fg)
+                    .child("传输"),
+            )
+            .when(running_count > 0, |s| {
+                s.child(pill(
+                    format!("{running_count}"),
+                    theme.primary,
+                    theme.primary_foreground,
+                ))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.transfer_center_open = !this.transfer_center_open;
+                cx.notify();
+            }));
+
         div()
             .h_flex()
             .items_center()
@@ -530,6 +1019,7 @@ impl LilacApp {
                         ),
                 )
             })
+            .when(!locked, |s| s.child(transfer_chip))
             .when(!locked, |s| s.child(sync_chip))
             .child(vault_chip)
             .child(

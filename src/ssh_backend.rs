@@ -13,7 +13,7 @@ use crate::models::{
 use crate::terminal_pane::{SessionCommand, TerminalStatus};
 use crate::toast::ToastKind;
 use async_trait::async_trait;
-use lilac_sftp::TransferId;
+use lilac_sftp::{TransferId, TransferView};
 use lilac_ssh::{
     AuthMethod, ConnectOptions, Connection, Endpoint, ForwardHandle, ForwardKind as SshForwardKind,
     ForwardSpec, HostKeyStatus, JumpHop, KeyboardInteractivePrompt, PasswordPrompt, Prompts,
@@ -82,6 +82,15 @@ pub enum UiEvent {
         file_key: u64,
         state: VerifyState,
     },
+    /// SFTP 会话的传输快照（全局传输中心镜像；与 SftpView 队列面板同源同频）。
+    TransfersUpdated {
+        session_id: u64,
+        label: String,
+        verify_enabled: bool,
+        snapshot: Vec<TransferView>,
+    },
+    /// SFTP 工作器已退出并完成会话清理（标签关闭且确认无在途传输，或断开清理后）。
+    SftpSessionEnded { session_id: u64 },
 }
 
 /// 准备好的连接参数（全部可 `Send` 到 Tokio 任务）。

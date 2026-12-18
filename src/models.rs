@@ -4,6 +4,7 @@
 //! `lilac-vault` 模型做双向转换并持久化到加密保险库。
 
 use crate::theme::ThemeKind;
+use lilac_sftp::{FileState, TransferDirection, TransferId, TransferView};
 use serde::{Deserialize, Serialize};
 
 /// 主机认证方式（UI 侧）。
@@ -67,6 +68,114 @@ impl VerifyState {
             VerifyState::Skipped => "未校验",
         }
     }
+}
+
+/// 全局传输中心里的单个文件镜像（由 `UiEvent::TransfersUpdated` 快照合并而来）。
+#[derive(Clone, Debug)]
+pub struct GlobalTransferFile {
+    pub batch: TransferId,
+    pub file_key: u64,
+    pub upload: bool,
+    pub name: String,
+    pub source: String,
+    pub target: String,
+    pub state: FileState,
+    pub transferred: u64,
+    pub total: u64,
+    pub speed_bps: f64,
+    pub eta_secs: Option<u64>,
+    pub error: Option<String>,
+    pub verify: VerifyState,
+}
+
+impl GlobalTransferFile {
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, FileState::Pending | FileState::Running)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        !self.is_running()
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.total == 0 {
+            if self.state == FileState::Completed {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (self.transferred as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// 全局传输中心里的一个 SFTP 会话（标签可已关闭，传输在后台继续）。
+#[derive(Clone, Debug)]
+pub struct GlobalTransferSession {
+    pub session_id: u64,
+    pub label: String,
+    /// 标签页已关闭、会话与传输由全局中心托管。
+    pub detached: bool,
+    /// 工作器已退出（通道已释放）。
+    pub ended: bool,
+    pub files: Vec<GlobalTransferFile>,
+}
+
+impl GlobalTransferSession {
+    pub fn running_count(&self) -> usize {
+        self.files.iter().filter(|f| f.is_running()).count()
+    }
+
+    pub fn has_finished(&self) -> bool {
+        self.files.iter().any(|f| f.is_finished())
+    }
+}
+
+/// 把一份传输快照合并进上一份镜像：进度字段全量刷新，校验状态按
+/// (批次, 文件) 沿用（校验结果走独立事件，不在快照里）。
+pub fn merge_global_files(
+    prev: &[GlobalTransferFile],
+    snapshot: &[TransferView],
+    verify_enabled: bool,
+) -> Vec<GlobalTransferFile> {
+    let mut out = Vec::new();
+    for view in snapshot {
+        let upload = view.direction == TransferDirection::Upload;
+        for file in &view.files {
+            let prev_file = prev
+                .iter()
+                .find(|f| f.batch == view.id && f.file_key == file.file_id.0);
+            let verify = match prev_file {
+                Some(f) => f.verify.clone(),
+                None => {
+                    if !verify_enabled {
+                        VerifyState::Off
+                    } else if file.state == FileState::Completed {
+                        VerifyState::Checking
+                    } else {
+                        VerifyState::Pending
+                    }
+                }
+            };
+            out.push(GlobalTransferFile {
+                batch: view.id,
+                file_key: file.file_id.0,
+                upload,
+                name: file.name.clone(),
+                source: file.source.clone(),
+                target: file.target.clone(),
+                state: file.state,
+                transferred: file.transferred,
+                total: file.total,
+                speed_bps: file.speed_bps,
+                eta_secs: file.eta_secs,
+                error: file.error.clone(),
+                verify,
+            });
+        }
+    }
+    out
 }
 
 /// 主机连接路线（UI 侧）。
@@ -607,5 +716,68 @@ mod tests {
         // 本地时间入口在本机时区下不 panic 且非空（具体值取决于运行机时区）。
         assert_eq!(format_timestamp(0).len(), 16);
         assert_eq!(format_timestamp(1_700_000_000_000).len(), 16);
+    }
+
+    #[test]
+    fn merge_global_files_preserves_verify_and_defaults() {
+        use lilac_sftp::{FileId, FileTransferView, TransferState};
+        let batch = TransferId::new();
+        let file_view = |state: FileState, transferred: u64| FileTransferView {
+            file_id: FileId(7),
+            name: "a.bin".into(),
+            source: "/local/a.bin".into(),
+            target: "/remote/a.bin".into(),
+            state,
+            transferred,
+            total: 100,
+            speed_bps: 0.0,
+            eta_secs: None,
+            error: None,
+        };
+        let snapshot = |state: FileState, transferred: u64| {
+            vec![TransferView {
+                id: batch,
+                direction: TransferDirection::Upload,
+                state: TransferState::Running,
+                total_files: 1,
+                completed_files: 0,
+                failed_files: 0,
+                skipped_files: 0,
+                total_bytes: 100,
+                transferred_bytes: transferred,
+                speed_bps: 0.0,
+                eta_secs: None,
+                files: vec![file_view(state, transferred)],
+                error: None,
+                result: None,
+            }]
+        };
+
+        // 首次出现且运行中、校验开启 → Pending；完成后 → Checking（新条目）。
+        let first = merge_global_files(&[], &snapshot(FileState::Running, 40), true);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].verify, VerifyState::Pending);
+        assert!(first[0].upload && first[0].is_running());
+
+        // 校验结果已由事件写入后，快照合并必须沿用（不被重置）。
+        let mut prev = first;
+        prev[0].verify = VerifyState::Ok {
+            digest: "ab".into(),
+        };
+        let merged = merge_global_files(&prev, &snapshot(FileState::Completed, 100), true);
+        assert_eq!(
+            merged[0].verify,
+            VerifyState::Ok {
+                digest: "ab".into()
+            }
+        );
+        assert!(merged[0].is_finished());
+        assert_eq!(merged[0].progress(), 1.0);
+
+        // 校验关闭时新条目为 Off；直接以完成态出现且校验开启 → Checking。
+        let off = merge_global_files(&[], &snapshot(FileState::Completed, 100), false);
+        assert_eq!(off[0].verify, VerifyState::Off);
+        let checking = merge_global_files(&[], &snapshot(FileState::Completed, 100), true);
+        assert_eq!(checking[0].verify, VerifyState::Checking);
     }
 }

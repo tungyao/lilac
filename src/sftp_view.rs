@@ -1462,6 +1462,7 @@ impl SftpView {
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<SftpWorkerEvent>();
         view.worker_tx = Some(cmd_tx.clone());
         view.event_tx = Some(ev_tx.clone());
+        let session_label = view.tab_title();
         if let Some(handle) = crate::runtime::handle() {
             handle.spawn(crate::sftp_backend::run_sftp_worker(
                 prepared,
@@ -1472,6 +1473,7 @@ impl SftpView {
                 parallel_files,
                 sync_meta,
                 view.worker_session_id,
+                session_label,
             ));
         } else {
             view.real_connecting = false;
@@ -2108,6 +2110,31 @@ impl SftpView {
     /// 全局传输中心用的工作器会话编号（真实会话非 0，演示/未连接为 0）。
     pub(crate) fn worker_session_id(&self) -> u64 {
         self.worker_session_id
+    }
+
+    /// 克隆工作器命令通道（供 App 全局传输中心下发取消/限速/暂停）。
+    pub(crate) fn worker_tx_clone(&self) -> Option<UnboundedSender<SftpWorkerCommand>> {
+        self.worker_tx.clone()
+    }
+
+    /// 标签关闭时调用：若有在途传输，从视图取走工作器通道交给 App 全局传输中心
+    /// 保活（工作器与传输继续跑到完成）；无在途传输返回 `None`，视图销毁后
+    /// 工作器通道自然关闭并清理会话。
+    /// 注意：刚入队、首份快照未到（<120ms）的批次可能看不见，按无在途处理。
+    pub(crate) fn detach_for_global_center(&mut self) -> Option<(u64, String)> {
+        if self.demo || self.worker_tx.is_none() {
+            return None;
+        }
+        let has_running = self
+            .transfers
+            .iter()
+            .any(|t| matches!(t.status, TransferStatus::Running));
+        if has_running {
+            self.worker_tx.take();
+            Some((self.worker_session_id, self.tab_title()))
+        } else {
+            None
+        }
     }
 
     pub fn tab_title(&self) -> String {
@@ -6077,16 +6104,26 @@ impl SftpView {
                                 .child(stats),
                         )
                         .child({
-                            let (verify_text, verify_color) = match &item.verify {
-                                VerifyState::Ok { .. } => (S::VERIFY_OK, theme.success),
-                                VerifyState::Checking => (S::VERIFY_CHECKING, theme.primary),
-                                VerifyState::Pending => (S::VERIFY_PENDING, theme.muted_foreground),
-                                VerifyState::Mismatch { .. } => (S::VERIFY_MISMATCH, theme.danger),
-                                VerifyState::Unavailable(_) => {
+                            // 仅运行中/已完成显示徽标；取消或失败的行不再追踪校验。
+                            let (verify_text, verify_color) = match (&item.verify, &item.status) {
+                                (_, TransferStatus::Failed(_))
+                                | (_, TransferStatus::Canceled)
+                                | (_, TransferStatus::Skipped) => ("", theme.muted_foreground),
+                                (VerifyState::Ok { .. }, _) => (S::VERIFY_OK, theme.success),
+                                (VerifyState::Checking, _) => (S::VERIFY_CHECKING, theme.primary),
+                                (VerifyState::Pending, _) => {
+                                    (S::VERIFY_PENDING, theme.muted_foreground)
+                                }
+                                (VerifyState::Mismatch { .. }, _) => {
+                                    (S::VERIFY_MISMATCH, theme.danger)
+                                }
+                                (VerifyState::Unavailable(_), _) => {
                                     (S::VERIFY_UNAVAILABLE, theme.warning)
                                 }
-                                VerifyState::Skipped => (S::VERIFY_SKIPPED, theme.muted_foreground),
-                                VerifyState::Off => ("", theme.muted_foreground),
+                                (VerifyState::Skipped, _) => {
+                                    (S::VERIFY_SKIPPED, theme.muted_foreground)
+                                }
+                                (VerifyState::Off, _) => ("", theme.muted_foreground),
                             };
                             div()
                                 .w(px(66.))
@@ -6468,7 +6505,7 @@ impl Render for SftpView {
                     .cursor_pointer()
                     .bg(verify_bg)
                     .hover(move |s| s.opacity(0.9))
-                    .child(icon(IconName::BadgeCheck, 13., verify_fg))
+                    .child(icon(IconName::Check, 13., verify_fg))
                     .child(
                         div()
                             .text_size(px(11.5))

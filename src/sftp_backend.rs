@@ -73,6 +73,14 @@ pub enum SftpWorkerCommand {
     },
     CancelAll,
     ClearFinished,
+    /// 全局传输中心：设置本会话聚合限速（`None` = 不限速）。
+    SetRateLimit {
+        bps: Option<u64>,
+    },
+    /// 全局传输中心：暂停/继续本会话全部传输。
+    SetPaused {
+        paused: bool,
+    },
     Retry,
     /// 读取远端文件到内存供内置编辑器/外部打开（所有类型；超过上限只回前缀）。
     ReadTextFile {
@@ -493,6 +501,10 @@ fn spawn_sftp_latency_reporter(
 fn spawn_transfer_forwarder(
     manager: TransferManager,
     event_tx: UnboundedSender<SftpWorkerEvent>,
+    app_event_tx: UnboundedSender<UiEvent>,
+    session_id: u64,
+    session_label: String,
+    verify_enabled: Arc<AtomicBool>,
 ) -> tokio::sync::oneshot::Sender<()> {
     let mut rx = manager.subscribe();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -515,7 +527,18 @@ fn spawn_transfer_forwarder(
                     if dirty {
                         dirty = false;
                         let snapshot = manager.snapshot();
-                        if event_tx.send(SftpWorkerEvent::Transfers { snapshot }).is_err() {
+                        // 双写：SftpView 队列面板一份（标签关了就失败，无妨），
+                        // App 全局传输中心一份（失败 = App 已退出，才停止）。
+                        let _ = event_tx.send(SftpWorkerEvent::Transfers {
+                            snapshot: snapshot.clone(),
+                        });
+                        let sent = app_event_tx.send(UiEvent::TransfersUpdated {
+                            session_id,
+                            label: session_label.clone(),
+                            verify_enabled: verify_enabled.load(Ordering::Relaxed),
+                            snapshot,
+                        });
+                        if sent.is_err() {
                             break;
                         }
                     }
@@ -1726,6 +1749,7 @@ pub async fn run_sftp_worker(
     parallel_files: usize,
     sync_meta: SyncSessionMeta,
     session_id: u64,
+    session_label: String,
 ) {
     let app_event_tx_clone = app_event_tx.clone();
     let prompts: Arc<dyn Prompts> = Arc::new(ChannelPrompts {
@@ -1744,6 +1768,9 @@ pub async fn run_sftp_worker(
     let mut latency_handle: Option<tokio::task::JoinHandle<()>> = None;
     // 当前传输是否在完成后做自动校验（由 Upload/Download 命令携带的开关更新）。
     let verify_enabled = Arc::new(AtomicBool::new(true));
+    // 全局限速/暂停的待应用值（连接建立前收到命令时先存这里，建管理器时套用）。
+    let mut pending_rate: Option<u64> = None;
+    let mut pending_paused = false;
 
     // 首次连接（Connected 后由 UI 按当前/主目录发起 ListDir，以便重连时保目录）
     match establish(&prepared, prompts.clone(), config.clone()).await {
@@ -1757,7 +1784,14 @@ pub async fn run_sftp_worker(
             client = Some(client_arc.clone());
             let mgr = TransferManager::new(client_arc.clone());
             manager = Some(mgr.clone());
-            forwarder_stop = Some(spawn_transfer_forwarder(mgr.clone(), event_tx.clone()));
+            forwarder_stop = Some(spawn_transfer_forwarder(
+                mgr.clone(),
+                event_tx.clone(),
+                app_event_tx_clone.clone(),
+                session_id,
+                session_label.clone(),
+                verify_enabled.clone(),
+            ));
             verifier_stop = Some(spawn_transfer_verifier(
                 mgr.clone(),
                 Some(conn_arc.clone()),
@@ -1767,6 +1801,8 @@ pub async fn run_sftp_worker(
                 app_event_tx_clone.clone(),
                 session_id,
             ));
+            mgr.set_rate_limit_bps(pending_rate);
+            mgr.set_paused(pending_paused);
             let _ = event_tx.send(SftpWorkerEvent::Connected { home });
         }
         Err(message) => {
@@ -1816,8 +1852,14 @@ pub async fn run_sftp_worker(
                         client = Some(client_arc.clone());
                         let mgr = TransferManager::new(client_arc.clone());
                         manager = Some(mgr.clone());
-                        forwarder_stop =
-                            Some(spawn_transfer_forwarder(mgr.clone(), event_tx.clone()));
+                        forwarder_stop = Some(spawn_transfer_forwarder(
+                            mgr.clone(),
+                            event_tx.clone(),
+                            app_event_tx_clone.clone(),
+                            session_id,
+                            session_label.clone(),
+                            verify_enabled.clone(),
+                        ));
                         verifier_stop = Some(spawn_transfer_verifier(
                             mgr.clone(),
                             Some(conn_arc.clone()),
@@ -1827,6 +1869,8 @@ pub async fn run_sftp_worker(
                             app_event_tx_clone.clone(),
                             session_id,
                         ));
+                        mgr.set_rate_limit_bps(pending_rate);
+                        mgr.set_paused(pending_paused);
                         let _ = event_tx.send(SftpWorkerEvent::Connected { home });
                     }
                     Err(message) => {
@@ -1891,6 +1935,12 @@ pub async fn run_sftp_worker(
                                 path,
                                 result: Err("SFTP 未连接，无法保存文件。".into()),
                             });
+                        }
+                        SftpWorkerCommand::SetRateLimit { bps } => {
+                            pending_rate = bps;
+                        }
+                        SftpWorkerCommand::SetPaused { paused } => {
+                            pending_paused = paused;
                         }
                         _ => {
                             let _ = event_tx.send(SftpWorkerEvent::OperationDone {
@@ -2267,6 +2317,18 @@ pub async fn run_sftp_worker(
                             });
                         }
                     }
+                    SftpWorkerCommand::SetRateLimit { bps } => {
+                        pending_rate = bps;
+                        if let Some(mgr) = manager.as_ref() {
+                            mgr.set_rate_limit_bps(bps);
+                        }
+                    }
+                    SftpWorkerCommand::SetPaused { paused } => {
+                        pending_paused = paused;
+                        if let Some(mgr) = manager.as_ref() {
+                            mgr.set_paused(paused);
+                        }
+                    }
                     SftpWorkerCommand::Retry => {}
                 }
             }
@@ -2283,6 +2345,8 @@ pub async fn run_sftp_worker(
         &mut latency_handle,
     )
     .await;
+    // 通知全局传输中心：本会话已结束（其命令通道可由 App 释放）。
+    let _ = app_event_tx_clone.send(UiEvent::SftpSessionEnded { session_id });
 }
 
 #[cfg(test)]
