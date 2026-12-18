@@ -7,7 +7,7 @@
 //! 后台任务与 UI 线程之间通过 `crate::ssh_backend::UiEvent` 通道通信，不阻塞 UI。
 
 use crate::app::LilacApp;
-use crate::models::format_timestamp;
+use crate::models::{ForwardRuleUi, format_timestamp};
 use crate::runtime::now_ms;
 use crate::ssh_backend::PreparedConnection;
 use crate::theme::terminal_palette;
@@ -67,6 +67,8 @@ pub enum SessionCommand {
     Write(Vec<u8>),
     Resize(u16, u16),
     Close,
+    /// 最新一组启用的端口转发规则（规则增删改/启停时由 App 下发，会话内对账启停）。
+    SetForwards(Vec<ForwardRuleUi>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

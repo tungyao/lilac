@@ -1215,12 +1215,18 @@ impl LilacApp {
                     .find(|f| f.id == id)
                     .map(|f| f.name.clone())
                     .unwrap_or_else(|| id.clone());
+                let host_id = self
+                    .forwards
+                    .iter()
+                    .find(|f| f.id == id)
+                    .and_then(|f| f.host_id.clone());
                 match self.store.delete_forward(&id) {
                     Ok(()) => {
                         if self.selected_forward.as_deref() == Some(id.as_str()) {
                             self.selected_forward = None;
                         }
                         self.reload_data(cx);
+                        self.push_forwards_to_terminals(host_id.as_deref(), cx);
                         self.add_toast(
                             crate::toast::ToastKind::Success,
                             "转发规则已删除",

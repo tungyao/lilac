@@ -2357,7 +2357,8 @@ impl LilacApp {
         } else {
             "新建端口转发"
         };
-        let subtitle = "规则保存在保险库中；当前版本暂未执行真实端口转发，将在转发引擎接入后生效。";
+        let subtitle =
+            "规则保存在保险库中；关联主机的终端会话连接期间生效（启停切换立即对已连接会话生效）。";
 
         let footer = div()
             .h_flex()
@@ -2417,10 +2418,12 @@ impl LilacApp {
         };
         let name = draft.name.clone();
         let id = draft.id.clone();
+        let host_id = draft.host_id.clone();
         match self.store.upsert_forward(draft) {
             Ok(()) => {
                 self.dialog = None;
                 self.reload_data(cx);
+                self.push_forwards_to_terminals(host_id.as_deref(), cx);
                 self.selected_forward = Some(id);
                 self.add_toast(
                     crate::toast::ToastKind::Success,

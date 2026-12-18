@@ -7,16 +7,19 @@
 //! 因此后台任务完全 `Send`，且绝不阻塞 UI 线程。
 
 use crate::backend::Store;
-use crate::models::{HostAuthUi, HostEntry, HostRouteUi, ProxyKindUi};
+use crate::models::{
+    ForwardKindUi, ForwardRuleUi, HostAuthUi, HostEntry, HostRouteUi, ProxyKindUi,
+};
 use crate::terminal_pane::{SessionCommand, TerminalStatus};
 use crate::toast::ToastKind;
 use async_trait::async_trait;
 use lilac_ssh::{
-    AuthMethod, ConnectOptions, Connection, Endpoint, HostKeyStatus, JumpHop,
-    KeyboardInteractivePrompt, PasswordPrompt, Prompts, ProxyConfig, ProxyKind as SshProxyKind,
-    Route, SshError, TotpConfig,
+    AuthMethod, ConnectOptions, Connection, Endpoint, ForwardHandle, ForwardKind as SshForwardKind,
+    ForwardSpec, HostKeyStatus, JumpHop, KeyboardInteractivePrompt, PasswordPrompt, Prompts,
+    ProxyConfig, ProxyKind as SshProxyKind, Route, SshError, TotpConfig, start_forward,
 };
 use lilac_terminal_view::SharedEngine;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +64,13 @@ pub enum UiEvent {
         kind: ToastKind,
         title: String,
         message: String,
+    },
+    /// 端口转发规则在本会话中的启停结果（侧栏卡片状态徽标）。
+    ForwardState {
+        term_id: String,
+        rule_id: String,
+        running: bool,
+        error: Option<String>,
     },
     /// 周期触发的用户态内存完整性扫描。
     SecuritySweep,
@@ -566,6 +576,112 @@ where
     })
 }
 
+fn forward_spec(rule: &ForwardRuleUi) -> ForwardSpec {
+    ForwardSpec {
+        id: rule.id.clone(),
+        name: rule.name.clone(),
+        kind: match rule.kind {
+            ForwardKindUi::Local => SshForwardKind::Local,
+            ForwardKindUi::Remote => SshForwardKind::Remote,
+            ForwardKindUi::Dynamic => SshForwardKind::Dynamic,
+        },
+        bind_host: rule.bind_host.clone(),
+        bind_port: rule.bind_port,
+        target_host: rule.target_host.clone(),
+        target_port: rule.target_port,
+    }
+}
+
+/// 本会话内的端口转发对账器：按期望规则集启停转发，状态经
+/// `UiEvent::ForwardState` 回报给侧栏卡片。规则变化（字段不同）按停旧起新处理。
+#[derive(Default)]
+struct ForwardManager {
+    active: HashMap<String, (ForwardSpec, ForwardHandle)>,
+}
+
+impl ForwardManager {
+    fn report(
+        event_tx: &UnboundedSender<UiEvent>,
+        term_id: &str,
+        rule_id: &str,
+        running: bool,
+        error: Option<String>,
+    ) {
+        let _ = event_tx.send(UiEvent::ForwardState {
+            term_id: term_id.to_string(),
+            rule_id: rule_id.to_string(),
+            running,
+            error,
+        });
+    }
+
+    async fn reconcile(
+        &mut self,
+        conn: &Arc<Connection>,
+        event_tx: &UnboundedSender<UiEvent>,
+        term_id: &str,
+        rules: &[ForwardRuleUi],
+    ) {
+        let desired: HashMap<String, ForwardSpec> = rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (r.id.clone(), forward_spec(r)))
+            .collect();
+
+        // 停止已移除或已变更的规则。
+        let stale: Vec<String> = self
+            .active
+            .iter()
+            .filter(|(id, (spec, _))| desired.get(*id) != Some(spec))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            if let Some((_, handle)) = self.active.remove(&id) {
+                handle.stop(conn).await;
+                Self::report(event_tx, term_id, &id, false, None);
+            }
+        }
+
+        // 启动新增规则；单条失败只回报该规则的错误状态，不影响其余规则与会话。
+        for (id, spec) in &desired {
+            if self.active.contains_key(id) {
+                continue;
+            }
+            match start_forward(conn.clone(), spec.clone()).await {
+                Ok(handle) => {
+                    Self::report(event_tx, term_id, id, true, None);
+                    self.active.insert(id.clone(), (spec.clone(), handle));
+                }
+                Err(err) => {
+                    Self::report(
+                        event_tx,
+                        term_id,
+                        id,
+                        false,
+                        Some(format!(
+                            "「{}」启动失败：{}",
+                            spec.name,
+                            describe_ssh_error(&err)
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn stop_all(
+        &mut self,
+        conn: &Connection,
+        event_tx: &UnboundedSender<UiEvent>,
+        term_id: &str,
+    ) {
+        for (id, (_, handle)) in std::mem::take(&mut self.active) {
+            handle.stop(conn).await;
+            Self::report(event_tx, term_id, &id, false, None);
+        }
+    }
+}
+
 /// 在 Tokio 任务中执行完整会话：连接 → 认证 → 打开 shell → 读写循环。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ssh_session(
@@ -576,6 +692,7 @@ pub async fn run_ssh_session(
     mut command_rx: UnboundedReceiver<SessionCommand>,
     initial_cols: u16,
     initial_rows: u16,
+    initial_forwards: Vec<ForwardRuleUi>,
 ) {
     let send_status = |status: TerminalStatus| {
         let _ = event_tx.send(UiEvent::Status {
@@ -659,6 +776,12 @@ pub async fn run_ssh_session(
         }
     });
 
+    // 端口转发：连接建立后按初始规则集启动，后续由 SetForwards 命令对账。
+    let mut forward_manager = ForwardManager::default();
+    forward_manager
+        .reconcile(&conn, &event_tx, &term_id, &initial_forwards)
+        .await;
+
     for command in &prepared.login_commands {
         let trimmed = command.trim();
         if trimmed.is_empty() {
@@ -684,6 +807,9 @@ pub async fn run_ssh_session(
                     }
                     Some(SessionCommand::Resize(cols, rows)) => {
                         let _ = shell.resize(cols.max(2), rows.max(1), None).await;
+                    }
+                    Some(SessionCommand::SetForwards(rules)) => {
+                        forward_manager.reconcile(&conn, &event_tx, &term_id, &rules).await;
                     }
                     Some(SessionCommand::Close) | None => {
                         let _ = shell.close().await;
@@ -715,6 +841,7 @@ pub async fn run_ssh_session(
     }
 
     latency_handle.abort();
+    forward_manager.stop_all(&conn, &event_tx, &term_id).await;
     let _ = shell.close().await;
     let _ = conn.disconnect().await;
     match failure {

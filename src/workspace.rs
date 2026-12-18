@@ -1297,6 +1297,7 @@ impl LilacApp {
                     let rule_id = rule.id.clone();
                     let rule_edit = rule.clone();
                     let rule_del = rule.id.clone();
+                    let rule_del_name = rule.name.clone();
                     let enabled = rule.enabled;
                     let host_name = rule
                         .host_id
@@ -1305,6 +1306,8 @@ impl LilacApp {
                         .map(|h| h.display_name())
                         .unwrap_or_else(|| "未关联主机".into());
                     let _ = (checked_bg, unchecked_bg, knob_on, knob_off);
+                    let is_running = self.forwards_running.contains_key(&rule.id);
+                    let failed_text = self.forwards_failed.get(&rule.id).map(|(_, m)| m.clone());
                     div()
                         .id(format!("fwd-card-{}", rule.id))
                         .v_flex()
@@ -1324,6 +1327,23 @@ impl LilacApp {
                                     theme.accent,
                                     theme.accent_foreground,
                                 ))
+                                .when(is_running, |s| {
+                                    s.child(pill(
+                                        "运行中",
+                                        theme.success.opacity(0.14),
+                                        theme.success,
+                                    ))
+                                })
+                                .when(failed_text.is_some(), |s| {
+                                    s.child(pill(
+                                        "启动失败",
+                                        theme.danger.opacity(0.14),
+                                        theme.danger,
+                                    ))
+                                })
+                                .when(enabled && !is_running && failed_text.is_none(), |s| {
+                                    s.child(pill("待连接", theme.muted, theme.muted_foreground))
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -1367,7 +1387,10 @@ impl LilacApp {
                                         move |this, _, _, cx| {
                                             this.open_confirm(
                                                 "删除转发规则",
-                                                format!("确定要删除转发规则「{}」吗？", rule_del),
+                                                format!(
+                                                    "确定要删除转发规则「{}」吗？",
+                                                    rule_del_name
+                                                ),
                                                 None,
                                                 "删除",
                                                 true,
@@ -1393,6 +1416,9 @@ impl LilacApp {
                                 .text_color(theme.muted_foreground)
                                 .child(format!("主机：{host_name}")),
                         )
+                        .when_some(failed_text, |s, msg| {
+                            s.child(div().text_size(px(11.)).text_color(theme.danger).child(msg))
+                        })
                         .into_any_element()
                 })
                 .collect();

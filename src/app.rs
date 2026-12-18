@@ -24,7 +24,7 @@ use crate::toast::{Toast, ToastKind};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +96,10 @@ pub struct LilacApp {
     pub hosts: Vec<HostEntry>,
     pub credentials: Vec<CredentialEntry>,
     pub forwards: Vec<ForwardRuleUi>,
+    /// 正在运行的转发：rule_id -> 承载会话 term_id（侧栏卡片状态徽标）。
+    pub forwards_running: HashMap<String, String>,
+    /// 启动失败的转发：rule_id -> (归属 term_id, 错误文案)。
+    pub forwards_failed: HashMap<String, (String, String)>,
     pub recents: Vec<RecentEntry>,
     pub settings: SettingsUi,
     /// 目录书签（加密存放在保险库秘密槽；解锁后由 reload_data 加载）。
@@ -273,6 +277,8 @@ impl LilacApp {
             hosts: Vec::new(),
             credentials: Vec::new(),
             forwards: Vec::new(),
+            forwards_running: HashMap::new(),
+            forwards_failed: HashMap::new(),
             recents: Vec::new(),
             settings,
             bookmarks: Vec::new(),
@@ -424,6 +430,8 @@ impl LilacApp {
             self.forwards.clear();
             self.recents.clear();
             self.bookmarks.clear();
+            self.forwards_running.clear();
+            self.forwards_failed.clear();
             self.palette_open = false;
             cx.notify();
             return;
@@ -1498,11 +1506,33 @@ impl LilacApp {
         let _ = self.store.touch_recent(recent);
         self.reload_data(cx);
 
+        // 端口转发初始规则集：同主机已有活跃终端时由既有会话承载，新会话不重复启动。
+        let initial_forwards = {
+            let host_active_elsewhere = self.terminals.iter().any(|t| {
+                t.id != term_id
+                    && is_saved_host
+                    && t.host_id.as_deref() == Some(host.id.as_str())
+                    && t.status.is_active()
+            });
+            if host_active_elsewhere {
+                Vec::new()
+            } else {
+                self.desired_forwards(Some(&host.id))
+            }
+        };
+
         match crate::runtime::handle() {
             Some(handle) => {
                 let event_tx = self.event_tx.clone();
                 handle.spawn(ssh_backend::run_ssh_session(
-                    term_id, prepared, event_tx, engine, command_rx, 80, 24,
+                    term_id,
+                    prepared,
+                    event_tx,
+                    engine,
+                    command_rx,
+                    80,
+                    24,
+                    initial_forwards,
                 ));
             }
             None => {
@@ -1657,6 +1687,24 @@ impl LilacApp {
                 }
                 cx.notify();
             }
+            UiEvent::ForwardState {
+                term_id,
+                rule_id,
+                running,
+                error,
+            } => {
+                if running {
+                    self.forwards_running.insert(rule_id.clone(), term_id);
+                    self.forwards_failed.remove(&rule_id);
+                } else if let Some(message) = error {
+                    self.forwards_running.remove(&rule_id);
+                    self.forwards_failed.insert(rule_id, (term_id, message));
+                } else {
+                    self.forwards_running.remove(&rule_id);
+                    self.forwards_failed.remove(&rule_id);
+                }
+                cx.notify();
+            }
             UiEvent::Output { term_id } => {
                 let view = self
                     .terminals
@@ -1725,6 +1773,9 @@ impl LilacApp {
                 }
             }
             UiEvent::Finished { term_id, status } => {
+                self.forwards_running.retain(|_, owner| owner != &term_id);
+                self.forwards_failed
+                    .retain(|_, (owner, _)| owner != &term_id);
                 let mut failure = None;
                 if let Some(tab) = self.terminals.iter_mut().find(|t| t.id == term_id) {
                     let was_connected = tab.status == TerminalStatus::Connected;
@@ -1742,6 +1793,15 @@ impl LilacApp {
                 }
                 if let Some((title, message)) = failure {
                     self.add_toast(ToastKind::Info, format!("{title} 会话已结束"), message, cx);
+                }
+                // 转发所有权转移：刚结束会话若是承载者，把规则下发给同主机其余已连接终端。
+                let finished_host = self
+                    .terminals
+                    .iter()
+                    .find(|t| t.id == term_id)
+                    .and_then(|t| t.host_id.clone());
+                if let Some(host_id) = finished_host {
+                    self.push_forwards_to_terminals(Some(&host_id), cx);
                 }
                 cx.notify();
             }
@@ -2572,6 +2632,34 @@ impl LilacApp {
         }
     }
 
+    /// 某主机当前启用的转发规则（会话初始集与下发集共用同一口径）。
+    pub fn desired_forwards(&self, host_id: Option<&str>) -> Vec<ForwardRuleUi> {
+        self.forwards
+            .iter()
+            .filter(|f| f.enabled && f.host_id.as_deref() == host_id)
+            .cloned()
+            .collect()
+    }
+
+    /// 把某主机最新规则集下发给其第一个已连接终端会话（其余同主机终端不重复承载，
+    /// 避免监听端口冲突）。无已连接会话时无操作，下次连接时由初始规则集生效。
+    pub fn push_forwards_to_terminals(&mut self, host_id: Option<&str>, cx: &mut Context<Self>) {
+        let Some(host_id) = host_id else {
+            return;
+        };
+        let desired = self.desired_forwards(Some(host_id));
+        if let Some(tab) = self
+            .terminals
+            .iter()
+            .find(|t| t.host_id.as_deref() == Some(host_id) && t.status.is_connected())
+        {
+            if let Some(tx) = &tab.command_tx {
+                let _ = tx.send(SessionCommand::SetForwards(desired));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn toggle_forward_enabled(&mut self, rule_id: &str, cx: &mut Context<Self>) {
         let Some(rule) = self.forwards.iter().find(|f| f.id == rule_id).cloned() else {
             return;
@@ -2581,6 +2669,7 @@ impl LilacApp {
         match self.store.upsert_forward(updated) {
             Ok(()) => {
                 self.reload_data(cx);
+                self.push_forwards_to_terminals(rule.host_id.as_deref(), cx);
                 self.add_toast(
                     ToastKind::Info,
                     if rule.enabled {
@@ -2589,12 +2678,12 @@ impl LilacApp {
                         "转发规则已启用"
                     },
                     format!(
-                        "「{}」{}",
+                        "「{}」{}（将在关联主机的终端会话期间生效）",
                         rule.name,
                         if rule.enabled {
                             "已停用"
                         } else {
-                            "已启用（将在关联主机连接时生效，需接入 lilac-ssh 转发）"
+                            "已启用"
                         }
                     ),
                     cx,
