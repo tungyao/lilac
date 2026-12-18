@@ -4270,8 +4270,9 @@ impl SftpView {
             rows.push(banner.into_any_element());
         }
         // 上级目录 `..` 行：固定在文件行最上方（不受排序与「显示隐藏文件」开关影响），
-        // 单击即返回上一层（复用工具栏「上级」按钮的 go_up，含同步浏览跟随）；
-        // 根目录无上一层时不显示，远端连接中/未连接时也不显示。
+        // 与普通目录行一致——单击无效、双击才返回上一层（复用工具栏「上级」按钮的
+        // go_up，含同步浏览跟随），避免误触；根目录无上一层时不显示，
+        // 远端连接中/未连接时也不显示。
         let show_parent_row =
             !(real_remote && (real_connecting || !real_connected)) && !pane_is_root(side, &cwd);
         if show_parent_row {
@@ -4333,8 +4334,10 @@ impl SftpView {
                             .text_color(theme.muted_foreground)
                             .child(S::UP),
                     )
-                    .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
-                        this.go_up(side, window, cx);
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            this.go_up(side, window, cx);
+                        }
                     }))
                     .into_any_element(),
             );
