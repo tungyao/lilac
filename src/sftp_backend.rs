@@ -2030,6 +2030,13 @@ async fn unpack_archive_remote(
     ))
 }
 
+/// 打包管线单个远端阶段（校验/解压）的超时：约 1 秒/MB，下限 60 秒、上限 1 小时。
+/// 正常远端直算/解压速度远高于 1MB/s，该上限只用于避免连接异常时无限等待。
+fn pack_stage_timeout(bytes: u64) -> Duration {
+    let secs = 60u64.saturating_add(bytes / 1_000_000).min(3600);
+    Duration::from_secs(secs)
+}
+
 /// 打包上传编排（独立任务）：本地打包 → 现有传输管线上传 → 两端 SHA-256 校验 →
 /// 远端解压 → 清理两端压缩包。本地临时目录必删；远端压缩包仅在解压成功后删除。
 async fn run_pack_upload(
@@ -2092,7 +2099,6 @@ async fn run_pack_upload(
     };
 
     send_progress("正在上传压缩包…", None);
-    let mut rx = manager.subscribe();
     let request = TransferRequest::upload([archive_local.clone()], remote_dir.clone())
         .with_conflict_policy(ConflictPolicy::Overwrite);
     let batch_id = match manager.enqueue(request) {
@@ -2102,26 +2108,16 @@ async fn run_pack_upload(
             return;
         }
     };
-    let upload_outcome: Result<(), String> = loop {
-        match rx.recv().await {
-            Ok(TransferEvent::BatchFinished { id, result }) if id == batch_id => {
-                if result.cancelled {
-                    break Err("压缩包上传已取消。".into());
-                }
-                if result.is_success() {
-                    break Ok(());
-                }
-                break Err(format!(
-                    "压缩包上传失败：{} 个文件未完成。",
-                    result.files_failed
-                ));
-            }
-            Ok(_) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                break Err("传输队列已关闭。".into());
-            }
-        }
+    // 用 watch 通道等批次结束（wait_for_finish）：完成结果不会因广播通道
+    // 溢出（Lagged 时 BatchFinished 可能被丢弃）而丢失，避免永久等待。
+    let upload_outcome: Result<(), String> = match manager.wait_for_finish(&batch_id).await {
+        Some(result) if result.cancelled => Err("压缩包上传已取消。".into()),
+        Some(result) if result.is_success() => Ok(()),
+        Some(result) => Err(format!(
+            "压缩包上传失败：{} 个文件未完成。",
+            result.files_failed
+        )),
+        None => Err("传输队列已关闭。".into()),
     };
     if let Err(err) = upload_outcome {
         send_finished(Err(err));
@@ -2130,14 +2126,26 @@ async fn run_pack_upload(
 
     send_progress("校验远端压缩包…", None);
     let local_str = archive_local.to_string_lossy().into_owned();
-    let state = verify_completed_file(
-        conn.as_deref(),
-        &client,
-        TransferDirection::Upload,
-        &local_str,
-        &remote_archive,
+    let state = match tokio::time::timeout(
+        pack_stage_timeout(stats.bytes_out),
+        verify_completed_file(
+            conn.as_deref(),
+            &client,
+            TransferDirection::Upload,
+            &local_str,
+            &remote_archive,
+        ),
     )
-    .await;
+    .await
+    {
+        Ok(state) => state,
+        Err(_) => {
+            send_finished(Err(format!(
+                "校验远端压缩包超时。压缩包保留在 {remote_archive}，确认完整性后可手动解压。"
+            )));
+            return;
+        }
+    };
     match state {
         VerifyState::Ok { .. } => {}
         VerifyState::Mismatch { .. } => {
@@ -2168,9 +2176,17 @@ async fn run_pack_upload(
         )));
         return;
     };
-    if let Err(err) =
-        unpack_archive_remote(conn_ref, &client, &remote_archive, &remote_dir, &top_names).await
+    if let Err(err) = match tokio::time::timeout(
+        pack_stage_timeout(stats.bytes_out),
+        unpack_archive_remote(conn_ref, &client, &remote_archive, &remote_dir, &top_names),
+    )
+    .await
     {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "远端解压超时（可能仍在后台解压）。压缩包保留在 {remote_archive}，可待其完成后手动清理。"
+        )),
+    } {
         send_finished(Err(err));
         return;
     }
@@ -2806,6 +2822,10 @@ pub async fn run_sftp_worker(
                         top_names,
                     } => {
                         let Some(mgr) = manager.as_ref() else {
+                            let _ = event_tx.send(SftpWorkerEvent::PackFinished {
+                                job_id,
+                                result: Err("SFTP 未连接，无法打包上传。".into()),
+                            });
                             continue;
                         };
                         tokio::spawn(run_pack_upload(
@@ -2937,6 +2957,14 @@ mod tests {
             assert_eq!(target, std::path::PathBuf::from("a.txt"));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_stage_timeout_bounds() {
+        assert_eq!(pack_stage_timeout(0), Duration::from_secs(60));
+        assert_eq!(pack_stage_timeout(300_000), Duration::from_secs(60));
+        assert_eq!(pack_stage_timeout(5_000_000), Duration::from_secs(65));
+        assert_eq!(pack_stage_timeout(u64::MAX), Duration::from_secs(3600));
     }
 
     #[test]
@@ -3130,5 +3158,217 @@ __LILAC_END__:1\n";
                 .unwrap()
                 .contains("permission denied")
         );
+    }
+
+    // ---------------------------------------------------------- 打包上传复现测试
+    //
+    // 环境门控的端到端复现用例：仅当设置 LILAC_PACK_REPRO 时才执行，
+    // 连接 LILAC_REPRO_* 指向的 SSH/SFTP 服务器（默认本机测试 sshd），
+    // 完整跑一遍 run_pack_upload（本地打包 → 上传 → 两端校验 → 远端解压）
+    // 并逐阶段打印进度；任一阶段超过总时限未完成即判定为卡死。
+    // 可在 x86_64-pc-windows-gnu 目标下编译后于 Wine 中运行以复现
+    // Windows → Linux 的打包上传卡死问题。
+
+    use async_trait::async_trait;
+    use lilac_ssh::{
+        AuthMethod, ConnectOptions, Endpoint, HostKeyStatus, KeyboardInteractivePrompt,
+        PasswordPrompt, Route,
+    };
+    use zeroize::Zeroizing;
+
+    struct AutoPrompts;
+
+    #[async_trait]
+    impl Prompts for AutoPrompts {
+        async fn confirm_host_key(
+            &self,
+            _host: &str,
+            _port: u16,
+            _status: &HostKeyStatus,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn password(
+            &self,
+            _prompt: &PasswordPrompt,
+        ) -> anyhow::Result<Option<Zeroizing<String>>> {
+            Ok(None)
+        }
+
+        async fn keyboard_interactive(
+            &self,
+            prompt: &KeyboardInteractivePrompt,
+        ) -> anyhow::Result<Vec<String>> {
+            Ok(vec![String::new(); prompt.questions.len()])
+        }
+    }
+
+    #[test]
+    fn pack_upload_end_to_end_repro() {
+        if std::env::var_os("LILAC_PACK_REPRO").is_none() {
+            eprintln!("[repro] LILAC_PACK_REPRO unset, skipping");
+            return;
+        }
+        let host = std::env::var("LILAC_REPRO_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        let port: u16 = std::env::var("LILAC_REPRO_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2222);
+        let username = std::env::var("LILAC_REPRO_USER").unwrap_or_else(|_| "lilac".into());
+        let password =
+            std::env::var("LILAC_REPRO_PASS").unwrap_or_else(|_| "lilac-test-pass".into());
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("lilac-pack-repro-{pid}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::create_dir_all(proj.join("empty-dir")).unwrap();
+        std::fs::create_dir_all(proj.join("中文目录")).unwrap();
+        std::fs::write(proj.join("a.txt"), b"hello lilac\n").unwrap();
+        // 300KB 伪随机（不可压缩）数据：压缩包 >100KB，覆盖断点续传 journal 路径。
+        let mut seed = 0x1234_5678u32;
+        let blob: Vec<u8> = (0..300_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        std::fs::write(proj.join("sub").join("b.log"), blob).unwrap();
+        std::fs::write(proj.join("中文目录").join("中文文件.txt"), "中文内容\n").unwrap();
+        for i in 0..300 {
+            std::fs::write(proj.join("sub").join(format!("f{i}.txt")), format!("f{i}")).unwrap();
+        }
+        let deep = proj.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.txt"), b"deep").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink("a.txt", proj.join("link.txt"));
+            let _ = std::os::unix::fs::symlink("..", proj.join("sub").join("cycle"));
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file("a.txt", proj.join("link.txt"));
+            let _ = std::os::windows::fs::symlink_dir("..", proj.join("sub").join("cycle"));
+        }
+
+        let remote_dir = std::env::var("LILAC_REPRO_REMOTE_DIR")
+            .unwrap_or_else(|_| format!("/home/lilac/lilac-pack-repro-{pid}"));
+        let known_hosts_path = base.join("known_hosts");
+        let journal_dir = base.join("journal");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome: Result<String, String> = runtime.block_on(async move {
+            let mut opts = ConnectOptions::default();
+            opts.known_hosts_path = known_hosts_path.clone();
+            let prepared = PreparedConnection {
+                route: Route::direct(Endpoint::new(host.clone(), port)),
+                options: opts,
+                methods: vec![AuthMethod::Password(Zeroizing::new(password))],
+                username: username.clone(),
+                login_commands: Vec::new(),
+            };
+            let prompts: Arc<dyn Prompts> = Arc::new(AutoPrompts);
+            let mut config = SftpConfig::default();
+            config.journal_dir = journal_dir.clone();
+            eprintln!("[repro] establishing connection to {host}:{port} as {username}");
+            let (connection, client, _home) = establish(&prepared, prompts, config)
+                .await
+                .map_err(|e| format!("establish failed: {e}"))?;
+            eprintln!("[repro] connected");
+            let conn = Arc::new(connection);
+            let manager = TransferManager::new(client.clone());
+            let (event_tx, mut event_rx) =
+                tokio::sync::mpsc::unbounded_channel::<SftpWorkerEvent>();
+            let started = std::time::Instant::now();
+            let handle = tokio::spawn(run_pack_upload(
+                424242,
+                vec![proj.clone()],
+                remote_dir.clone(),
+                "lilac-pack-repro.tar.gz".to_string(),
+                vec!["proj".to_string()],
+                Some(conn.clone()),
+                client.clone(),
+                manager.clone(),
+                event_tx.clone(),
+            ));
+            let mut last_stage = String::new();
+            let mut finished: Option<Result<String, String>> = None;
+            while finished.is_none() {
+                let elapsed = started.elapsed();
+                if elapsed > Duration::from_secs(120) {
+                    return Err(format!(
+                        "REPRODUCED HANG: no PackFinished within 120s; last stage: {last_stage:?}"
+                    ));
+                }
+                let remaining = Duration::from_secs(120) - elapsed;
+                match tokio::time::timeout(remaining, event_rx.recv()).await {
+                    Ok(Some(SftpWorkerEvent::PackProgress {
+                        message, percent, ..
+                    })) => {
+                        let stage = format!("{message} ({percent:?})");
+                        if stage != last_stage {
+                            eprintln!(
+                                "[repro] t={:.1}s stage: {}",
+                                started.elapsed().as_secs_f64(),
+                                stage
+                            );
+                            last_stage = stage;
+                        }
+                    }
+                    Ok(Some(SftpWorkerEvent::PackFinished { result, .. })) => {
+                        finished = Some(result);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(format!(
+                            "event channel closed before PackFinished; last stage: {last_stage:?}"
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "REPRODUCED HANG: event recv timed out; last stage: {last_stage:?}"
+                        ));
+                    }
+                }
+            }
+            let _ = handle.await;
+            let result = finished.unwrap();
+            eprintln!(
+                "[repro] pack finished: {result:?} in {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+            // 远端解压产物核对：proj/a.txt 应存在，压缩包应已删除。
+            match client
+                .symlink_metadata(&format!("{remote_dir}/proj/a.txt"))
+                .await
+            {
+                Ok(_) => eprintln!("[repro] remote proj/a.txt exists"),
+                Err(e) => return Err(format!("remote extracted file missing: {e}")),
+            }
+            match client
+                .symlink_metadata(&format!("{remote_dir}/lilac-pack-repro.tar.gz"))
+                .await
+            {
+                Ok(_) => return Err("remote archive was not cleaned up".into()),
+                Err(_) => eprintln!("[repro] remote archive cleaned up"),
+            }
+            let _ = conn
+                .execute(&format!("rm -rf {}", shell_quote(&remote_dir)))
+                .await;
+            result
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        match &outcome {
+            Ok(msg) => eprintln!("[repro] SUCCESS: {msg}"),
+            Err(e) => eprintln!("[repro] FAILED: {e}"),
+        }
+        outcome.expect("pack upload repro");
     }
 }
