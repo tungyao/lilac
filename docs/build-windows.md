@@ -292,9 +292,9 @@ CARGO_TARGET_DIR=/tmp/opencode/target-win ./scripts/build-windows-cross.sh --rel
 | 项目 | 结果 |
 |---|---|
 | 构建耗时（增量重编译 root 并链接；含独立窗口内置编辑器（syntect 高亮、查找替换、右键外部打开与监听写回）/会话恢复等改动与内嵌 `lilac-sum` 助手） | 1m29s |
-| `dist/lilac.exe` | **35,104,768 bytes（33.48 MiB）** |
-| 便携 zip `dist/lilac-0.1.0-windows-x64-portable.zip` | 15,205,094 bytes（14.50 MiB，含 exe + README.md） |
-| SHA-256 (`lilac.exe`) | `7a8fa3caa83221d8edd8a340a3c82176710c708102d84761a9472aa3ade4793f` |
+| `dist/lilac.exe` | **35,112,448 bytes（33.49 MiB）** |
+| 便携 zip `dist/lilac-0.1.0-windows-x64-portable.zip` | 15,207,869 bytes（14.50 MiB，含 exe + README.md） |
+| SHA-256 (`lilac.exe`) | `4fb5e163a766e3b8a71733525291ff9602ba2a859702416a71fb4902b5fe6671` |
 | PE | `PE32+ executable (GUI) x86-64, for MS Windows, 11 sections`（`windows_subsystem = "windows"`，无控制台窗口） |
 | 导入 DLL | 全部为 Windows 系统 DLL（kernel32/user32/gdi32/d3d11/dxgi/dwrite/dcomp/dwmapi/comctl32/ole32/crypt32/secur32/ws2_32/msvcrt 等），无 MinGW 运行库 DLL |
 

@@ -148,11 +148,26 @@ pub(crate) struct SftpPaneSession {
     pub local_sort: PaneSort,
     pub remote_sort: PaneSort,
     pub show_hidden: bool,
+    /// 每面板独立的隐藏文件显示开关；旧会话无此字段时回退到上面的全局字段。
+    #[serde(default)]
+    pub local_show_hidden: Option<bool>,
+    #[serde(default)]
+    pub remote_show_hidden: Option<bool>,
     pub sync_browse: bool,
     pub backup_enabled: bool,
     /// 传输完成后自动校验（旧会话文件无此字段时默认开启）。
     #[serde(default = "default_true")]
     pub verify_enabled: bool,
+}
+
+impl SftpPaneSession {
+    pub(crate) fn local_hidden_visible(&self) -> bool {
+        self.local_show_hidden.unwrap_or(self.show_hidden)
+    }
+
+    pub(crate) fn remote_hidden_visible(&self) -> bool {
+        self.remote_show_hidden.unwrap_or(self.show_hidden)
+    }
 }
 
 fn default_true() -> bool {
@@ -765,6 +780,8 @@ struct PaneState {
     path_input: Entity<InputState>,
     /// 当前列排序（点击列头切换，两侧面板各自独立）。
     sort: PaneSort,
+    /// 本面板是否显示隐藏条目（点开头名称的文件/文件夹；本地另含 Windows 隐藏属性）。
+    show_hidden: bool,
     /// 列表滚动句柄；进入新目录 / 换排序 / 重连时回到顶部。
     scroll_handle: ScrollHandle,
 }
@@ -1019,7 +1036,6 @@ pub struct SftpView {
     local: PaneState,
     remote: PaneState,
     mock_fs: MockFs,
-    show_hidden: bool,
     /// 同步浏览：切换一侧目录时另一侧跟随相同相对路径。
     sync_browse: bool,
     /// 传输备份：覆盖目标前先备份已存在的目标文件并记录同步历史。
@@ -1096,9 +1112,6 @@ fn read_local_dir(path: &Path, show_hidden: bool) -> Result<Vec<FileRow>, String
     let mut rows = Vec::new();
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !show_hidden && name.starts_with('.') {
-            continue;
-        }
         let symlink_meta = entry.metadata().ok();
         let path = entry.path();
         let link_meta = std::fs::symlink_metadata(&path).ok();
@@ -1107,6 +1120,18 @@ fn read_local_dir(path: &Path, show_hidden: bool) -> Result<Vec<FileRow>, String
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
         let meta = symlink_meta.or(link_meta);
+        // 隐藏条目：点开头文件名；Windows 另含隐藏属性（FILE_ATTRIBUTE_HIDDEN）。
+        #[cfg(windows)]
+        let attr_hidden = {
+            use std::os::windows::fs::MetadataExt;
+            meta.as_ref()
+                .is_some_and(|m| m.file_attributes() & 0x2 != 0)
+        };
+        #[cfg(not(windows))]
+        let attr_hidden = false;
+        if !show_hidden && (name.starts_with('.') || attr_hidden) {
+            continue;
+        }
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let modified = meta
@@ -1412,6 +1437,7 @@ impl SftpView {
                 error: local_error,
                 path_input: local_path_input,
                 sort: PaneSort::default(),
+                show_hidden: false,
                 scroll_handle: ScrollHandle::new(),
             },
             remote: PaneState {
@@ -1422,10 +1448,10 @@ impl SftpView {
                 error: remote_error,
                 path_input: remote_path_input,
                 sort: PaneSort::default(),
+                show_hidden: false,
                 scroll_handle: ScrollHandle::new(),
             },
             mock_fs,
-            show_hidden: false,
             sync_browse: false,
             backup_enabled: true,
             verify_enabled: true,
@@ -1534,7 +1560,8 @@ impl SftpView {
         view.remote.cwd = pane.remote_cwd.clone();
         view.remote.sort = pane.remote_sort;
         view.local.sort = pane.local_sort;
-        view.show_hidden = pane.show_hidden;
+        view.local.show_hidden = pane.local_hidden_visible();
+        view.remote.show_hidden = pane.remote_hidden_visible();
         view.sync_browse = pane.sync_browse;
         view.backup_enabled = pane.backup_enabled;
         view.verify_enabled = pane.verify_enabled;
@@ -1690,7 +1717,9 @@ impl SftpView {
             remote_cwd: self.remote.cwd.clone(),
             local_sort: self.local.sort,
             remote_sort: self.remote.sort,
-            show_hidden: self.show_hidden,
+            show_hidden: self.local.show_hidden,
+            local_show_hidden: Some(self.local.show_hidden),
+            remote_show_hidden: Some(self.remote.show_hidden),
             sync_browse: self.sync_browse,
             backup_enabled: self.backup_enabled,
             verify_enabled: self.verify_enabled,
@@ -1705,7 +1734,8 @@ impl SftpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_hidden = pane.show_hidden;
+        self.local.show_hidden = pane.local_hidden_visible();
+        self.remote.show_hidden = pane.remote_hidden_visible();
         self.sync_browse = pane.sync_browse;
         self.backup_enabled = pane.backup_enabled;
         self.verify_enabled = pane.verify_enabled;
@@ -2261,7 +2291,7 @@ impl SftpView {
         match side {
             PaneSide::Local => {
                 let path = PathBuf::from(&self.local.cwd);
-                match read_local_dir(&path, self.show_hidden) {
+                match read_local_dir(&path, self.local.show_hidden) {
                     Ok(mut rows) => {
                         sort_file_rows(&mut rows, self.local.sort);
                         self.local.entries = rows;
@@ -2276,7 +2306,7 @@ impl SftpView {
             }
             PaneSide::Remote => {
                 if self.demo {
-                    match self.mock_fs.list(&self.remote.cwd, self.show_hidden) {
+                    match self.mock_fs.list(&self.remote.cwd, self.remote.show_hidden) {
                         Ok(mut rows) => {
                             sort_file_rows(&mut rows, self.remote.sort);
                             self.remote.entries = rows;
@@ -2564,11 +2594,23 @@ impl SftpView {
         cx.notify();
     }
 
-    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
-        self.show_hidden = !self.show_hidden;
-        self.reload_side(PaneSide::Local);
-        if self.demo {
-            self.reload_side(PaneSide::Remote);
+    fn toggle_hidden(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        {
+            let pane = match side {
+                PaneSide::Local => &mut self.local,
+                PaneSide::Remote => &mut self.remote,
+            };
+            pane.show_hidden = !pane.show_hidden;
+            // 隐藏/显示切换后旧选中索引可能指向不可见条目，直接清空本面板选择。
+            pane.clear_selection();
+        }
+        match side {
+            PaneSide::Local => self.reload_side(PaneSide::Local),
+            PaneSide::Remote => {
+                if self.demo {
+                    self.reload_side(PaneSide::Remote);
+                }
+            }
         }
         cx.emit(SftpViewEvent::SessionStateChanged);
         cx.notify();
@@ -2578,7 +2620,7 @@ impl SftpView {
     fn visible_indices(&self, side: PaneSide) -> Vec<usize> {
         let (entries, filter_hidden) = match side {
             PaneSide::Local => (&self.local.entries, false),
-            PaneSide::Remote => (&self.remote.entries, !self.demo && !self.show_hidden),
+            PaneSide::Remote => (&self.remote.entries, !self.demo && !self.remote.show_hidden),
         };
         entries
             .iter()
@@ -4353,14 +4395,17 @@ impl SftpView {
             };
         let entries = entries;
         let real_remote = side == PaneSide::Remote && !self.demo;
-        let visible_count = if real_remote && !self.show_hidden {
+        let visible_count = if real_remote && !self.remote.show_hidden {
             entries.iter().filter(|r| !r.name.starts_with('.')).count()
         } else {
             entries.len()
         };
         let real_connecting = self.real_connecting;
         let real_connected = self.real_connected;
-        let show_hidden = self.show_hidden;
+        let show_hidden = match side {
+            PaneSide::Local => self.local.show_hidden,
+            PaneSide::Remote => self.remote.show_hidden,
+        };
         let bookmark_side = bookmark_side_of(side);
         let bookmark_current = self.current_bookmark_id(bookmark_side).is_some();
         let bookmark_panel_open = self.bookmark_panel == Some(side);
@@ -4526,21 +4571,24 @@ impl SftpView {
                             }),
                         ),
                     )
-                    .child(
-                        icon_button(
-                            ("sftp-hidden", side_u),
-                            if show_hidden {
+                    .child({
+                        let hidden_btn = Button::new(("sftp-hidden", side_u))
+                            .small()
+                            .icon(if show_hidden {
                                 IconName::Eye
                             } else {
                                 IconName::EyeOff
-                            },
-                            15.,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_hidden(cx);
-                        })),
-                    )
+                            })
+                            .label("隐藏文件");
+                        let hidden_btn = if show_hidden {
+                            hidden_btn.primary()
+                        } else {
+                            hidden_btn.ghost()
+                        };
+                        hidden_btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_hidden(side, cx);
+                        }))
+                    })
                     .child({
                         let btn = Button::new(("sftp-bookmark", side_u))
                             .xsmall()
@@ -5661,6 +5709,10 @@ impl SftpView {
                     Some(bm) => (S::REMOVE_CURRENT_BOOKMARK, IconName::X, Some(bm.id.clone())),
                     None => (S::ADD_CURRENT_BOOKMARK, IconName::Plus, None),
                 };
+            let pane_hidden_visible = match side {
+                PaneSide::Local => self.local.show_hidden,
+                PaneSide::Remote => self.remote.show_hidden,
+            };
             card = card
                 .child(
                     sftp_context_item(
@@ -5702,6 +5754,28 @@ impl SftpView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
                         this.select_all(side, cx);
+                    })),
+                )
+                .child(
+                    sftp_context_item(
+                        "sftp-ctx-hidden",
+                        if pane_hidden_visible {
+                            "关闭隐藏文件显示"
+                        } else {
+                            "显示隐藏文件"
+                        },
+                        if pane_hidden_visible {
+                            IconName::Eye
+                        } else {
+                            IconName::EyeOff
+                        },
+                        false,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.toggle_hidden(side, cx);
                     })),
                 )
                 .child(

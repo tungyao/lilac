@@ -98,6 +98,8 @@ mod tests {
                         },
                         remote_sort: PaneSort::default(),
                         show_hidden: true,
+                        local_show_hidden: Some(true),
+                        remote_show_hidden: Some(false),
                         sync_browse: false,
                         backup_enabled: true,
                         verify_enabled: true,
@@ -116,6 +118,10 @@ mod tests {
                 assert_eq!(s.pane.remote_sort.column, SortColumn::Name);
                 assert_eq!(s.pane.local_sort.direction, SortDirection::Desc);
                 assert!(s.pane.show_hidden);
+                assert_eq!(s.pane.local_show_hidden, Some(true));
+                assert_eq!(s.pane.remote_show_hidden, Some(false));
+                assert!(s.pane.local_hidden_visible());
+                assert!(!s.pane.remote_hidden_visible());
             }
             _ => panic!("expected sftp tab"),
         }
